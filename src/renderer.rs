@@ -162,10 +162,10 @@ impl Renderer {
         if let Some(line) = self.shared.clock.try_get() {
             self.line = line;
         }
-        if let Ok(plan) = self.shared.plan.try_lock() {
-            if plan.as_ref().map(Arc::as_ptr) != self.plan.as_ref().map(Arc::as_ptr) {
-                self.plan = plan.clone();
-            }
+        if let Ok(plan) = self.shared.plan.try_lock()
+            && plan.as_ref().map(Arc::as_ptr) != self.plan.as_ref().map(Arc::as_ptr)
+        {
+            self.plan = plan.clone();
         }
 
         // During calibration every speaker plays undelayed, so what the microphone hears is each
@@ -194,7 +194,7 @@ impl Renderer {
         let wanted_gain = if playing { wanted_gain } else { 0.0 };
         let glide = 1.0 - (-1.0 / (0.01 * self.device_rate)).exp() as f32;
 
-        for frame in out.chunks_exact_mut(2) {
+        for frame in out.as_chunks_mut::<2>().0 {
             self.gain += (wanted_gain - self.gain) * glide;
             let mut s = self.fetch(self.pos);
             if let Some((old, left)) = self.fade {

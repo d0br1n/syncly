@@ -1,7 +1,9 @@
 //! Runs the real engine against a real sound server with pretend speakers in a pretend room.
 //!
-//! Needs `pulseaudio` and `pactl`, so it is not part of a plain `cargo test`:
+//! Needs a sound server and `pactl`, so it is not part of a plain `cargo test`:
 //! `cargo test --test fake_speakers -- --ignored --nocapture`
+//!
+//! It starts its own PulseAudio, or its own PipeWire when `SYNCLY_TEST_SERVER=pipewire`.
 #![cfg(target_os = "linux")]
 
 use std::collections::VecDeque;
@@ -32,28 +34,38 @@ struct Server {
 
 impl Server {
     fn start() -> Self {
-        let dir = std::env::temp_dir().join(format!("syncly-pulse-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let socket = dir.join("native");
+        use std::os::unix::process::CommandExt;
+        let pipewire = std::env::var("SYNCLY_TEST_SERVER").is_ok_and(|s| s == "pipewire");
+        let dir = std::env::temp_dir().join(format!("syncly-sound-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("pulse")).unwrap();
+        let socket = dir.join("pulse/native");
         // Safety: nothing else runs in this process yet.
         unsafe {
             std::env::set_var("PULSE_SERVER", format!("unix:{}", socket.display()));
-            std::env::set_var("PULSE_RUNTIME_PATH", &dir);
+            std::env::set_var("PULSE_RUNTIME_PATH", dir.join("pulse"));
         }
-        let process = Command::new("pulseaudio")
-            .args(["-n", "--daemonize=no", "--use-pid-file=no", "--exit-idle-time=-1", "--log-level=error", "-L"])
-            .arg(format!("module-native-protocol-unix auth-anonymous=1 socket={}", socket.display()))
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("pulseaudio is installed");
+        let mut command = if pipewire {
+            let mut c = Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/pipewire.sh"));
+            c.arg(&dir);
+            c
+        } else {
+            let mut c = Command::new("pulseaudio");
+            c.args(["-n", "--daemonize=no", "--use-pid-file=no", "--exit-idle-time=-1", "--log-level=error", "-L"]);
+            c.arg(format!("module-native-protocol-unix auth-anonymous=1 socket={}", socket.display()));
+            c
+        };
+        // In its own group, so everything it starts can be stopped together.
+        let process = command.process_group(0).stderr(Stdio::null()).spawn().expect("a sound server is installed");
         wait_for("the sound server", 10.0, || socket.exists() && pactl(&["info"]).is_some());
+        // PipeWire answers a little before its session manager is ready to change defaults.
+        std::thread::sleep(Duration::from_secs(if pipewire { 2 } else { 0 }));
         Self { process, dir }
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.process.kill();
+        let _ = Command::new("kill").args(["--", &format!("-{}", self.process.id())]).status();
         let _ = self.process.wait();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -153,7 +165,7 @@ impl Room {
         let play = move |block: &mut [f32], _: f64| {
             let mut air = air.lock().unwrap();
             primed |= air.len() > 4800;
-            for frame in block.chunks_exact_mut(2) {
+            for frame in block.as_chunks_mut::<2>().0 {
                 frame.fill(if primed { air.pop_front().unwrap_or(0.0) } else { 0.0 });
             }
         };

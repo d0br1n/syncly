@@ -1,0 +1,22 @@
+name: macOS
+# Mac minutes count tenfold, so this only runs when something specific to the Mac changes.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+    branches: ["**"]
+    paths: ["src/audio/macos.rs", "src/capture/macos.rs", "packaging/macos/**", ".github/workflows/macos.yml"]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --lib
+      - run: packaging/macos/build-app.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: syncly-macos
+          path: dist/*.zip

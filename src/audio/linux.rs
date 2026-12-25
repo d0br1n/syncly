@@ -131,7 +131,7 @@ pub fn play(id: &str, start: impl FnOnce(f64) -> Render, failed: Arc<AtomicBool>
         block.clear();
         block.resize(bytes.len() / FRAME_BYTES * 2, 0.0);
         render(&mut block, heard_at);
-        for (out, sample) in bytes.chunks_exact_mut(4).zip(&block) {
+        for (out, sample) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&block) {
             out.copy_from_slice(&sample.to_le_bytes());
         }
         written += bytes.len() as i64;
@@ -190,7 +190,7 @@ pub fn record(id: &str, start: impl FnOnce(f64) -> Receive, failed: Arc<AtomicBo
         rest.extend_from_slice(bytes);
         let whole = rest.len() - rest.len() % (4 * channels as usize);
         block.clear();
-        block.extend(rest[..whole].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+        block.extend(rest[..whole].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
         rest.drain(..whole);
         receive(&block, channels as usize);
     };

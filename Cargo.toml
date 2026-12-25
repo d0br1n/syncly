@@ -7,7 +7,9 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+ctrlc = { version = "3.5.4", features = ["termination"] }
 dirs = "6"
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "accesskit"] }
 env_logger = "0.11.13"
 log = "0.4"
 rustfft = "6"
@@ -33,3 +35,6 @@ strip = true
 [profile.dev]
 opt-level = 2
 debug = 1
+
+[dev-dependencies]
+egui_kittest = "0.38"

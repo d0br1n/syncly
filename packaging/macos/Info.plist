@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Syncly</string>
+  <key>CFBundleDisplayName</key><string>Syncly</string>
+  <key>CFBundleIdentifier</key><string>app.syncly.Syncly</string>
+  <key>CFBundleExecutable</key><string>syncly</string>
+  <key>CFBundleIconFile</key><string>Syncly</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>VERSION</string>
+  <key>CFBundleVersion</key><string>VERSION</string>
+  <key>LSMinimumSystemVersion</key><string>14.2</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Syncly listens to a chirp from each speaker to measure how late it is. Nothing is stored or sent.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Syncly takes the sound this Mac is playing and sends it to all your speakers.</string>
+</dict>
+</plist>

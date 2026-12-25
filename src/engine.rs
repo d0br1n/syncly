@@ -282,10 +282,10 @@ impl Worker {
     }
 
     fn save(&mut self) {
-        if std::mem::take(&mut self.unsaved) {
-            if let Err(e) = self.config.save(&self.options.config_path) {
-                log::warn!("could not save settings: {e:#}");
-            }
+        if std::mem::take(&mut self.unsaved)
+            && let Err(e) = self.config.save(&self.options.config_path)
+        {
+            log::warn!("could not save settings: {e:#}");
         }
     }
 
@@ -298,11 +298,11 @@ impl Worker {
         self.microphones = system.microphones()?;
         self.system = Some(system);
         for speaker in &self.found {
-            if let Some(known) = self.config.speakers.get_mut(&speaker.id) {
-                if known.name != speaker.name {
-                    known.name = speaker.name.clone();
-                    self.unsaved = true;
-                }
+            if let Some(known) = self.config.speakers.get_mut(&speaker.id)
+                && known.name != speaker.name
+            {
+                known.name = speaker.name.clone();
+                self.unsaved = true;
             }
         }
         Ok(())
@@ -537,7 +537,8 @@ impl Worker {
         }
         self.unsaved = true;
         self.notice = Some(if problems.is_empty() {
-            let text = format!("All {measured} speakers are lined up. They were up to {slowest:.0} ms apart.");
+            let who = if measured == 2 { "Both speakers".to_owned() } else { format!("All {measured} speakers") };
+            let text = format!("{who} are lined up. They were {slowest:.0} ms apart.");
             Notice { text, problem: false }
         } else {
             Notice { text: problems.join(" "), problem: true }

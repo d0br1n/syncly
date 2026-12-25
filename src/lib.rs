@@ -13,3 +13,4 @@ pub mod resample;
 pub mod ring;
 #[cfg(test)]
 mod sim;
+pub mod ui;

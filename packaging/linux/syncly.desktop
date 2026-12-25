@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Syncly
+Comment=Play the same sound, in sync, on several Bluetooth speakers
+Exec=syncly
+Icon=syncly
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=bluetooth;speaker;sync;multiroom;
+StartupWMClass=syncly
