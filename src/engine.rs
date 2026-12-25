@@ -13,10 +13,10 @@ use anyhow::{Context, Result, bail};
 
 use crate::audio::{self, Device, System};
 use crate::beat::Beat;
-use crate::calibrate::{Lag, Plan, Recording, measure};
+use crate::calibrate::{Lag, Plan, Recording, delays, measure};
 use crate::capture::{self, Capture, Link};
 use crate::clock::now;
-use crate::config::{self, Config, MAX_DELAY_MS};
+use crate::config::{self, Change, Config};
 use crate::renderer::{Control, Renderer, Shared};
 use crate::ring::RATE;
 
@@ -39,7 +39,8 @@ pub enum Source {
 }
 
 pub enum Command {
-    Speaker(String, config::Speaker),
+    /// Change a setting of the speaker with this id.
+    Change(String, Change),
     /// `None` stops.
     Play(Option<Source>),
     Measure,
@@ -79,6 +80,15 @@ pub struct SpeakerView {
 pub struct Notice {
     pub text: String,
     pub problem: bool,
+    about: About,
+}
+
+/// Decides when a notice has stopped being true.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum About {
+    SoundSystem,
+    LinedUp,
+    Other,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -87,6 +97,8 @@ pub struct View {
     pub microphones: Vec<Device>,
     pub microphone: Option<String>,
     pub source: Option<Source>,
+    /// The computer's sound has been asked for but is not coming yet.
+    pub waiting: bool,
     /// Loudness of the computer's sound, 0 to 1.
     pub level: f32,
     /// What the measurement is doing and how far along it is, 0 to 1.
@@ -157,7 +169,9 @@ struct Open {
 }
 
 enum Playing {
-    Computer(#[allow(dead_code, reason = "held to keep capturing")] Capture),
+    /// Capture is being started elsewhere, because macOS may first ask the user for permission.
+    Starting(mpsc::Receiver<Result<Capture>>),
+    Computer(Capture),
     Beat(#[allow(dead_code, reason = "held to keep ticking")] Beat),
 }
 
@@ -228,36 +242,43 @@ impl Worker {
                 Err(RecvTimeoutError::Timeout) => {}
             }
             if now() >= self.next_scan {
-                if let Err(e) = self.scan() {
-                    self.complain(e);
-                    self.system = None;
+                match self.scan() {
+                    Ok(()) => self.withdraw_notice(About::SoundSystem),
+                    Err(e) => {
+                        self.system = None;
+                        self.notice = Some(Notice { text: format!("{e:#}"), problem: true, about: About::SoundSystem });
+                    }
                 }
                 self.save();
+                let capturing = matches!(&self.playing, Some(Playing::Computer(c)) if c.is_stale());
+                if capturing && self.measuring.is_none() {
+                    log::info!("the computer's own output changed, starting capture afresh");
+                    self.stop_playing();
+                }
                 self.next_scan = now() + SCAN_SECONDS;
             }
             self.update_speakers();
+            self.update_starting();
             self.update_source();
             self.update_headroom();
             self.update_measuring();
             self.publish();
         }
         self.stop_measuring();
-        self.playing = None;
+        self.stop_playing();
         self.save();
     }
 
     fn handle(&mut self, command: Command) {
         match command {
-            Command::Speaker(id, mut settings) => {
-                settings.delay_ms = settings.delay_ms.clamp(0.0, MAX_DELAY_MS);
-                settings.volume = settings.volume.clamp(0.0, 1.0);
+            Command::Change(id, change) => {
                 self.refused.remove(&id);
-                self.config.speakers.insert(id, settings);
+                self.config.speakers.entry(id).or_default().change(change);
                 self.unsaved = true;
             }
             Command::Play(source) => {
                 self.wanted = source;
-                self.playing = None;
+                self.stop_playing();
                 self.retry_playing_at = 0.0;
                 self.notice = None;
             }
@@ -278,7 +299,11 @@ impl Worker {
 
     fn complain(&mut self, error: anyhow::Error) {
         log::warn!("{error:#}");
-        self.notice = Some(Notice { text: format!("{error:#}"), problem: true });
+        self.notice = Some(Notice { text: format!("{error:#}"), problem: true, about: About::Other });
+    }
+
+    fn withdraw_notice(&mut self, about: About) {
+        self.notice.take_if(|n| n.about == about);
     }
 
     fn save(&mut self) {
@@ -310,11 +335,15 @@ impl Worker {
 
     /// Open what should be playing, close what should not, and pass on settings.
     fn update_speakers(&mut self) {
+        let before = self.open.len();
         self.open.retain(|id, open| {
             let enabled = self.config.speakers.get(id).is_some_and(|s| s.enabled);
             let present = self.found.iter().any(|f| f.id == *id);
             enabled && present && !open.failed.load(Ordering::Relaxed)
         });
+        if self.open.len() < before {
+            self.withdraw_notice(About::LinedUp);
+        }
         for speaker in &self.found {
             let id = &speaker.id;
             let Some(settings) = self.config.speakers.get(id).filter(|s| s.enabled) else { continue };
@@ -326,6 +355,7 @@ impl Worker {
                         log::info!("playing on {}", speaker.name);
                         self.refused.remove(id);
                         self.open.insert(id.clone(), open);
+                        self.notice.take_if(|n| n.about == About::LinedUp);
                     }
                     Err(e) => {
                         log::warn!("could not open {}: {e:#}", speaker.name);
@@ -342,8 +372,13 @@ impl Worker {
 
     fn update_source(&mut self) {
         if self.link.failed.swap(false, Ordering::Relaxed) && matches!(self.playing, Some(Playing::Computer(_))) {
-            self.playing = None;
+            self.stop_playing();
             self.retry_playing_at = now() + 1.0;
+        }
+        if self.open.is_empty() {
+            // Nowhere to play, so let the computer play for itself until a speaker is back.
+            self.stop_playing();
+            return;
         }
         let Some(source) = self.wanted.filter(|_| self.playing.is_none() && now() >= self.retry_playing_at) else {
             if self.wanted.is_none() && self.shared.ring.end() as f64 > self.source_frame() {
@@ -353,19 +388,58 @@ impl Worker {
         };
         self.shared.clock.free_run(self.measuring.is_some());
         self.shared.ring.restart_at(self.source_frame() as i64);
-        self.shared.headroom.store((self.needed_headroom() * RATE) as i64, Ordering::Relaxed);
+        if self.measuring.is_none() {
+            // Every speaker jumps when this changes, which would spoil a measurement.
+            self.shared.headroom.store((self.needed_headroom() * RATE) as i64, Ordering::Relaxed);
+        }
         self.playing_since = now();
         self.playing = match source {
             Source::Beat => Some(Playing::Beat(Beat::start(self.shared.clone()))),
-            Source::Computer => match Capture::start(self.shared.clone(), self.link.clone()) {
-                Ok(capture) => Some(Playing::Computer(capture)),
-                Err(e) => {
-                    self.wanted = None;
-                    self.complain(e.context("Could not take over the computer's sound"));
-                    None
-                }
-            },
+            Source::Computer => {
+                let (done, starting) = mpsc::channel();
+                let (shared, link) = (self.shared.clone(), self.link.clone());
+                std::thread::spawn(move || {
+                    let _ = done.send(Capture::start(shared, link));
+                });
+                Some(Playing::Starting(starting))
+            }
         };
+    }
+
+    /// Follow up on a capture that was starting.
+    fn update_starting(&mut self) {
+        let Some(Playing::Starting(starting)) = &self.playing else { return };
+        match starting.try_recv() {
+            Ok(Ok(capture)) => {
+                self.playing = Some(Playing::Computer(capture));
+                self.playing_since = now();
+            }
+            Ok(Err(e)) => {
+                self.playing = None;
+                self.wanted = None;
+                self.complain(e.context("Could not take over the computer's sound"));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => self.playing = None,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    /// On macOS, ending a capture can hang for a minute and a half if its permission question was
+    /// never answered. So it ends elsewhere, and gets a moment to do so in the normal case.
+    fn stop_playing(&mut self) {
+        let (done, ended) = mpsc::channel();
+        match self.playing.take() {
+            Some(Playing::Starting(starting)) => std::thread::spawn(move || {
+                drop(starting.recv());
+                let _ = done.send(());
+            }),
+            Some(Playing::Computer(capture)) => std::thread::spawn(move || {
+                drop(capture);
+                let _ = done.send(());
+            }),
+            Some(Playing::Beat(_)) | None => return,
+        };
+        let _ = ended.recv_timeout(Duration::from_secs(1));
     }
 
     /// The frame a source should be producing right now.
@@ -384,7 +458,8 @@ impl Worker {
     fn update_headroom(&mut self) {
         let starved = self.open.values().map(|o| o.control.starved.swap(0, Ordering::Relaxed)).max().unwrap_or(0);
         let lateness = self.source_frame() - self.shared.ring.end() as f64;
-        let flowing = self.playing.is_some() && lateness < IDLE_SECONDS * RATE && now() - self.playing_since > 1.0;
+        let playing = matches!(self.playing, Some(Playing::Computer(_) | Playing::Beat(_)));
+        let flowing = playing && lateness < IDLE_SECONDS * RATE && now() - self.playing_since > 1.0;
         if !flowing || self.measuring.is_some() {
             return;
         }
@@ -442,16 +517,20 @@ impl Worker {
 
     fn update_measuring(&mut self) {
         let Some(m) = &self.measuring else { return };
-        let problem = if m.speakers.iter().any(|id| !self.open.contains_key(id)) {
-            Some("A speaker disconnected while it was being measured. Try again")
-        } else if m.microphone_failed.load(Ordering::Relaxed) {
-            Some("The microphone stopped while measuring. Try again")
-        } else {
-            None
-        };
-        if let Some(problem) = problem {
+        if let Some(gone) = m.speakers.iter().find(|id| !self.open.contains_key(*id)) {
+            let turned_off = !self.config.speakers.get(gone).is_some_and(|s| s.enabled);
             self.stop_measuring();
-            self.complain(anyhow::anyhow!(problem));
+            if turned_off {
+                let text = "Lining up was stopped because a speaker was turned off".to_owned();
+                self.notice = Some(Notice { text, problem: false, about: About::Other });
+            } else {
+                self.complain(anyhow::anyhow!("A speaker disconnected while it was being measured. Try again"));
+            }
+            return;
+        }
+        if m.microphone_failed.load(Ordering::Relaxed) {
+            self.stop_measuring();
+            self.complain(anyhow::anyhow!("The microphone stopped while measuring. Try again"));
             return;
         }
 
@@ -503,45 +582,46 @@ impl Worker {
         m.began.max(newest + self.options.settle_seconds)
     }
 
-    /// Hold every speaker back until the slowest one catches up.
+    /// Take over the delays that line the speakers up, or explain why there are none.
     fn apply(&mut self, speakers: &[String], lags: &[Lag]) {
-        let slowest = lags.iter().filter_map(|l| if let Lag::Measured { ms, .. } = l { Some(*ms) } else { None });
-        let slowest = slowest.fold(0.0, f64::max);
-        let (mut measured, mut problems) = (0, vec![]);
-        for (id, lag) in speakers.iter().zip(lags) {
+        let delays = delays(lags);
+        let mut problems = vec![];
+        for (i, (id, lag)) in speakers.iter().zip(lags).enumerate() {
             log::info!("{id}: {lag:?}");
             let (Some(open), Some(settings)) = (self.open.get_mut(id), self.config.speakers.get_mut(id)) else {
                 continue;
             };
-            open.timing = match lag {
-                Lag::Measured { ms, .. } => {
-                    settings.delay_ms = (slowest - ms) as f32;
-                    measured += 1;
-                    Timing::Measured
+            match (lag, &delays) {
+                (_, Some(delays)) => {
+                    settings.change(Change::Delay(delays[i] as f32));
+                    open.timing = Timing::Measured;
                 }
-                Lag::NotHeard => {
+                (Lag::Measured { .. }, None) => {}
+                (Lag::NotHeard, None) => {
                     problems.push(format!(
-                        "The microphone did not hear {}. Turn it up or move the computer closer, then measure again.",
+                        "The microphone did not hear {}. Turn it up with its own buttons, or move the computer closer.",
                         settings.name
                     ));
-                    Timing::NotHeard
+                    open.timing = Timing::NotHeard;
                 }
-                Lag::Unsteady => {
+                (Lag::Unsteady, None) => {
                     problems.push(format!(
-                        "{} kept changing its timing. Its connection may be weak. Wait a minute, then measure again.",
+                        "{} kept changing its timing. Its connection may be weak, or the room too loud.",
                         settings.name
                     ));
-                    Timing::Unsteady
+                    open.timing = Timing::Unsteady;
                 }
             };
         }
         self.unsaved = true;
-        self.notice = Some(if problems.is_empty() {
-            let who = if measured == 2 { "Both speakers".to_owned() } else { format!("All {measured} speakers") };
-            let text = format!("{who} are lined up. They were {slowest:.0} ms apart.");
-            Notice { text, problem: false }
+        self.notice = Some(if let Some(delays) = delays {
+            let who = if speakers.len() == 2 { "Both".to_owned() } else { format!("All {}", speakers.len()) };
+            let apart = delays.iter().copied().fold(0.0, f64::max);
+            let text = format!("{who} speakers are lined up. They were {apart:.0} ms apart.");
+            Notice { text, problem: false, about: About::LinedUp }
         } else {
-            Notice { text: problems.join(" "), problem: true }
+            problems.push("Nothing was changed. Line up again when that is fixed.".to_owned());
+            Notice { text: problems.join(" "), problem: true, about: About::Other }
         });
     }
 
@@ -584,6 +664,7 @@ impl Worker {
             microphones: self.microphones.clone(),
             microphone: self.microphone_in_use().map(|m| m.id.clone()),
             source: self.wanted,
+            waiting: matches!(self.playing, Some(Playing::Starting(_))),
             level: match self.playing {
                 Some(Playing::Computer(_)) => f32::from_bits(self.link.level.load(Ordering::Relaxed)),
                 _ => 0.0,

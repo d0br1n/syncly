@@ -25,6 +25,16 @@ impl Capture {
         let stream = feed_from(&format!("{VIRTUAL_SINK}.monitor"), shared, link)?;
         Ok(Self { _stream: stream, _sink: sink })
     }
+
+    /// Whether to start afresh. Never needed here, but a newly connected Bluetooth speaker may have
+    /// become the default output, and then has to give that back.
+    pub fn is_stale(&self) -> bool {
+        if pactl(&["get-default-sink"]).is_ok_and(|current| current != VIRTUAL_SINK) {
+            log::info!("taking the default output back");
+            let _ = pactl(&["set-default-sink", VIRTUAL_SINK]);
+        }
+        false
+    }
 }
 
 struct VirtualSink {

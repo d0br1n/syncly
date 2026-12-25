@@ -22,14 +22,15 @@ impl System {
 
     pub fn speakers(&self) -> Result<Vec<Device>> {
         let outputs = self.0.output_devices().context("Could not list the speakers")?;
-        Ok(in_order(outputs.filter_map(|d| describe(&d)).collect()))
+        Ok(in_order(outputs.filter_map(|d| describe(&d)).collect(), |d| d.bluetooth))
     }
 
     /// A Bluetooth speaker's own microphone is left out: opening it switches the speaker to
     /// telephone quality.
     pub fn microphones(&self) -> Result<Vec<Device>> {
         let inputs = self.0.input_devices().context("Could not list the microphones")?;
-        Ok(in_order(inputs.filter_map(|d| describe(&d)).filter(|d| !d.bluetooth).collect()))
+        let inputs = inputs.filter_map(|d| describe(&d)).filter(|d| !d.bluetooth);
+        Ok(in_order(inputs.collect(), |d| d.id == "BuiltInMicrophoneDevice"))
     }
 
     pub fn default_microphone(&self) -> Option<String> {

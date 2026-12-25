@@ -15,6 +15,7 @@ use objc2_core_audio::{
     AudioHardwareDestroyProcessTap, AudioObjectGetPropertyData, AudioObjectID, AudioObjectPropertyAddress,
     CATapDescription, CATapMuteBehavior, kAudioAggregateDeviceIsPrivateKey, kAudioAggregateDeviceNameKey,
     kAudioAggregateDeviceTapAutoStartKey, kAudioAggregateDeviceTapListKey, kAudioAggregateDeviceUIDKey,
+    kAudioDevicePropertyNominalSampleRate, kAudioHardwarePropertyDefaultOutputDevice,
     kAudioHardwarePropertyTranslatePIDToProcessObject, kAudioObjectPropertyElementMain,
     kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject, kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey,
     kAudioTapPropertyFormat,
@@ -30,14 +31,32 @@ pub struct Capture {
     // Dropped in this order: stop reading, then remove what was being read.
     _reader: Reader,
     _tap: Tap,
+    output: Option<(AudioObjectID, u64)>,
 }
 
 impl Capture {
+    /// The first time, this waits until the user has answered macOS's permission question.
     pub fn start(shared: Arc<Shared>, link: Link) -> Result<Self> {
+        let output = default_output();
         let tap = Tap::create()?;
         let feed = Feed::new(shared, link, tap.sample_rate()?);
-        Ok(Self { _reader: Reader::start(tap.device, feed)?, _tap: tap })
+        Ok(Self { _reader: Reader::start(tap.device, feed)?, _tap: tap, output })
     }
+
+    /// Whether to start afresh. A tap does not survive a change of the Mac's own output, which
+    /// happens by itself whenever a Bluetooth speaker connects.
+    pub fn is_stale(&self) -> bool {
+        default_output() != self.output
+    }
+}
+
+/// The Mac's own output and its sample rate.
+fn default_output() -> Option<(AudioObjectID, u64)> {
+    let (mut device, mut rate): (AudioObjectID, f64) = (0, 0.0);
+    let system = kAudioObjectSystemObject as AudioObjectID;
+    get(system, kAudioHardwarePropertyDefaultOutputDevice, None, &mut device).ok()?;
+    get(device, kAudioDevicePropertyNominalSampleRate, None, &mut rate).ok()?;
+    Some((device, rate as u64))
 }
 
 /// Passes what a device records to the feed. The capture device is private, so it is not in the
@@ -47,6 +66,9 @@ struct Reader {
     callback: AudioDeviceIOProcID,
     feed: *mut Feed,
 }
+
+// Safety: only the callback uses the pointer until the reader is dropped.
+unsafe impl Send for Reader {}
 
 impl Reader {
     fn start(device: AudioObjectID, feed: Feed) -> Result<Self> {
@@ -67,11 +89,14 @@ impl Reader {
 impl Drop for Reader {
     fn drop(&mut self) {
         unsafe {
+            let stopped = self.callback.is_none() || AudioDeviceStop(self.device, self.callback) == 0;
             if self.callback.is_some() {
-                AudioDeviceStop(self.device, self.callback);
                 AudioDeviceDestroyIOProcID(self.device, self.callback);
             }
-            drop(Box::from_raw(self.feed));
+            // If stopping failed the callback may still run once more, so leave it its feed.
+            if stopped {
+                drop(Box::from_raw(self.feed));
+            }
         }
     }
 }
@@ -128,7 +153,8 @@ impl Tap {
             (kAudioAggregateDeviceNameKey, object(NSString::from_str("Syncly capture"))),
             (kAudioAggregateDeviceUIDKey, object(NSString::from_str(&uid))),
             (kAudioAggregateDeviceTapListKey, object(NSArray::from_retained_slice(&[sub_tap]))),
-            (kAudioAggregateDeviceTapAutoStartKey, yes()),
+            // Otherwise it waits for an app to begin playing, which one that already plays never does.
+            (kAudioAggregateDeviceTapAutoStartKey, object(NSNumber::new_bool(false))),
             (kAudioAggregateDeviceIsPrivateKey, yes()),
         ]);
         // NSDictionary and CFDictionary are the same object to the system.

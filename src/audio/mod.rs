@@ -26,8 +26,8 @@ pub type Render = Box<dyn FnMut(&mut [f32], f64) + Send>;
 /// Receives a recorded block and its number of channels.
 pub type Receive = Box<dyn FnMut(&[f32], usize) + Send>;
 
-/// Bluetooth first, then by name.
-fn in_order(mut devices: Vec<Device>) -> Vec<Device> {
-    devices.sort_by_key(|d| (!d.bluetooth, d.name.to_lowercase()));
+/// The more likely choices first, then by name.
+fn in_order(mut devices: Vec<Device>, likely: impl Fn(&Device) -> bool) -> Vec<Device> {
+    devices.sort_by_key(|d| (!likely(d), d.name.to_lowercase()));
     devices
 }

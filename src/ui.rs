@@ -1,6 +1,5 @@
 //! The window.
 
-use std::collections::BTreeMap;
 use std::process::Command as Process;
 use std::time::{Duration, Instant};
 
@@ -9,7 +8,7 @@ use eframe::egui::{
     Response, RichText, ScrollArea, Slider, Stroke, Ui, Vec2,
 };
 
-use crate::config::{self, MAX_DELAY_MS};
+use crate::config::{Change, MAX_DELAY_MS};
 use crate::engine::{Command, Engine, Source, SpeakerView, State, Timing, View};
 use crate::renderer::Channel;
 
@@ -43,15 +42,15 @@ impl eframe::App for Window {
 #[derive(Default)]
 pub struct Panel {
     /// Settings just changed here, shown until the engine has caught up.
-    edits: BTreeMap<String, (config::Speaker, Instant)>,
+    edits: Vec<(String, Change, Instant)>,
 }
 
 impl Panel {
     pub fn draw(&mut self, ui: &mut Ui, mut view: View) -> Vec<Command> {
-        self.edits.retain(|_, (_, when)| when.elapsed() < Duration::from_millis(300));
-        for speaker in &mut view.speakers {
-            if let Some((settings, _)) = self.edits.get(&speaker.id) {
-                speaker.settings = settings.clone();
+        self.edits.retain(|(_, _, when)| when.elapsed() < Duration::from_millis(300));
+        for (id, change, _) in &self.edits {
+            if let Some(speaker) = view.speakers.iter_mut().find(|s| s.id == *id) {
+                speaker.settings.change(*change);
             }
         }
         let mut commands = vec![];
@@ -85,7 +84,7 @@ impl Panel {
                 );
             });
         }
-        let several = view.speakers.iter().filter(|s| s.settings.enabled).count() > 1;
+        let several = ready(view) > 1;
         for speaker in bluetooth {
             self.speaker(ui, speaker, several, commands);
         }
@@ -146,9 +145,16 @@ impl Panel {
                 });
             });
         });
-        if settings != speaker.settings {
-            self.edits.insert(speaker.id.clone(), (settings.clone(), Instant::now()));
-            commands.push(Command::Speaker(speaker.id.clone(), settings));
+        let old = &speaker.settings;
+        let changes = [
+            (settings.enabled != old.enabled).then_some(Change::Enabled(settings.enabled)),
+            (settings.volume != old.volume).then_some(Change::Volume(settings.volume)),
+            (settings.delay_ms != old.delay_ms).then_some(Change::Delay(settings.delay_ms)),
+            (settings.channel != old.channel).then_some(Change::Channel(settings.channel)),
+        ];
+        for change in changes.into_iter().flatten() {
+            self.edits.push((speaker.id.clone(), change, Instant::now()));
+            commands.push(Command::Change(speaker.id.clone(), change));
         }
     }
 }
@@ -175,6 +181,11 @@ fn source(ui: &mut Ui, view: &View, commands: &mut Vec<Command>) {
             ui.vertical(|ui| {
                 ui.label(RichText::new("This computer's sound").size(16.0).strong());
                 ui.label(match view.source {
+                    Some(_) if ready(view) == 0 => "Waiting for a speaker to connect",
+                    Some(Source::Computer) if view.waiting && cfg!(target_os = "macos") => {
+                        "If macOS asks to record system audio, allow it"
+                    }
+                    Some(Source::Computer) if view.waiting => "Starting",
                     Some(Source::Computer) => "Playing on your speakers",
                     Some(Source::Beat) => "Playing the test beat",
                     None if any => "Playing normally",
@@ -197,12 +208,12 @@ fn source(ui: &mut Ui, view: &View, commands: &mut Vec<Command>) {
                 }
             });
         });
-        if view.source == Some(Source::Computer) {
+        if view.source == Some(Source::Computer) && !view.waiting && ready(view) > 0 {
             ui.add(ProgressBar::new(view.level.clamp(0.0, 1.0).sqrt()).desired_height(6.0).fill(GOOD));
             if view.level < 0.0005 {
                 let hint = if cfg!(target_os = "macos") {
                     "No sound yet. Play something. If this stays, allow Syncly under System Settings, Privacy & \
-                     Security, Screen & System Audio Recording."
+                     Security, Screen & System Audio Recording, then quit and reopen it."
                 } else {
                     "No sound yet. Play something in any app."
                 };
@@ -228,13 +239,16 @@ fn line_up(ui: &mut Ui, view: &View, commands: &mut Vec<Command>) {
              microphone, and delays the faster ones to match. Do this where you will be listening, and again whenever \
              a speaker reconnects or you hear an echo.",
         );
-        let ready = view.speakers.iter().filter(|s| s.state == State::Ready).count() >= 2;
+        let ready = ready(view) >= 2;
         ui.horizontal(|ui| {
             if ui.add_enabled(ready, big_button("Line up speakers", ACCENT, Some(Color32::WHITE))).clicked() {
                 commands.push(Command::Measure);
             }
             if !ready {
-                ui.label(RichText::new("Turn on two or more speakers first").weak());
+                let ticked = view.speakers.iter().filter(|s| s.settings.enabled).count();
+                let why =
+                    if ticked >= 2 { "Waiting for a second speaker" } else { "Turn on two or more speakers first" };
+                ui.label(RichText::new(why).weak());
             }
         });
         ui.horizontal(|ui| {
@@ -264,6 +278,10 @@ fn slider(ui: &mut Ui, text: &str, value: &mut f32, max: f32, unit: &str) -> Res
     let slider = ui.add(Slider::new(value, 0.0..=max).show_value(false)).labelled_by(label.id);
     let number = DragValue::new(value).range(0.0..=max).fixed_decimals(0).suffix(unit);
     slider | ui.add(number).labelled_by(label.id)
+}
+
+fn ready(view: &View) -> usize {
+    view.speakers.iter().filter(|s| s.state == State::Ready).count()
 }
 
 fn status(speaker: &SpeakerView, several: bool) -> (&'static str, Option<Color32>) {
@@ -354,7 +372,7 @@ mod tests {
     use super::*;
 
     fn speaker(name: &str, enabled: bool, state: State, timing: Timing) -> SpeakerView {
-        let settings = config::Speaker { name: name.into(), enabled, ..Default::default() };
+        let settings = crate::config::Speaker { name: name.into(), enabled, ..Default::default() };
         SpeakerView { id: name.to_lowercase(), bluetooth: true, settings, state, timing }
     }
 
@@ -374,9 +392,8 @@ mod tests {
     fn ticking_a_speaker_turns_it_on() {
         let view = View { speakers: vec![speaker("JBL", false, State::Off, Timing::Unknown)], ..View::default() };
         let commands = click(view, "JBL");
-        let [Command::Speaker(id, settings)] = &commands[..] else { panic!("{} commands", commands.len()) };
-        assert_eq!(id, "jbl");
-        assert!(settings.enabled);
+        let [Command::Change(id, change)] = &commands[..] else { panic!("{} commands", commands.len()) };
+        assert_eq!((id.as_str(), *change), ("jbl", Change::Enabled(true)));
     }
 
     #[test]

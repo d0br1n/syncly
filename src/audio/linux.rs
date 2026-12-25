@@ -40,7 +40,7 @@ impl System {
     pub fn speakers(&self) -> Result<Vec<Device>> {
         let sinks = block_on(self.0.list_sinks()).context("Could not list the speakers")?;
         let sinks = sinks.into_iter().map(|s| device(&s.name, s.description.as_ref()));
-        Ok(in_order(sinks.filter(|d| d.id != VIRTUAL_SINK).collect()))
+        Ok(in_order(sinks.filter(|d| d.id != VIRTUAL_SINK).collect(), |d| d.bluetooth))
     }
 
     /// A Bluetooth speaker's own microphone is left out: opening it switches the speaker to
@@ -48,7 +48,8 @@ impl System {
     pub fn microphones(&self) -> Result<Vec<Device>> {
         let sources = block_on(self.0.list_sources()).context("Could not list the microphones")?;
         let microphones = sources.into_iter().filter(|s| s.monitor_of_sink_index.is_none());
-        Ok(in_order(microphones.map(|s| device(&s.name, s.description.as_ref())).filter(|d| !d.bluetooth).collect()))
+        let microphones = microphones.map(|s| device(&s.name, s.description.as_ref())).filter(|d| !d.bluetooth);
+        Ok(in_order(microphones.collect(), |d| d.id.starts_with("alsa_input.pci")))
     }
 
     pub fn default_microphone(&self) -> Option<String> {

@@ -140,6 +140,16 @@ pub enum Lag {
     Unsteady,
 }
 
+/// How long to hold each speaker back so that all match the slowest. Delays only mean something
+/// together, so there are none unless every speaker was measured.
+pub fn delays(lags: &[Lag]) -> Option<Vec<f64>> {
+    let late: Option<Vec<f64>> =
+        lags.iter().map(|lag| if let Lag::Measured { ms, .. } = lag { Some(*ms) } else { None }).collect();
+    let late = late?;
+    let slowest = late.iter().copied().fold(0.0, f64::max);
+    Some(late.iter().map(|ms| slowest - ms).collect())
+}
+
 /// The lag of each speaker in the plan's order. `headroom` is the offset all speakers played with.
 pub fn measure(plan: &Plan, line: Line, headroom: f64, rec: &Recording) -> Vec<Lag> {
     let speakers = plan.order.len();
@@ -305,6 +315,15 @@ mod tests {
                 assert!((ms - truth).abs() < 1.0, "measured {ms}, really {truth}");
             }
         }
+    }
+
+    #[test]
+    fn delays_are_all_or_nothing() {
+        let late = |ms| Lag::Measured { ms, spread_ms: 0.1 };
+        assert_eq!(delays(&[late(0.0), late(185.0), late(70.0)]), Some(vec![185.0, 0.0, 115.0]));
+        // Otherwise the speakers that were heard would lose the delay that matched the other one.
+        assert_eq!(delays(&[late(0.0), Lag::NotHeard, late(70.0)]), None);
+        assert_eq!(delays(&[late(0.0), Lag::Unsteady]), None);
     }
 
     #[test]

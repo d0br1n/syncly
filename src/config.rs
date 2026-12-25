@@ -22,6 +22,26 @@ pub struct Speaker {
     pub channel: Channel,
 }
 
+/// One setting at a time, so that changing the volume can never bring back an old delay.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Change {
+    Enabled(bool),
+    Volume(f32),
+    Delay(f32),
+    Channel(Channel),
+}
+
+impl Speaker {
+    pub fn change(&mut self, change: Change) {
+        match change {
+            Change::Enabled(on) => self.enabled = on,
+            Change::Volume(volume) => self.volume = volume.clamp(0.0, 1.0),
+            Change::Delay(ms) => self.delay_ms = ms.clamp(0.0, MAX_DELAY_MS),
+            Change::Channel(channel) => self.channel = channel,
+        }
+    }
+}
+
 impl Default for Speaker {
     fn default() -> Self {
         Self { name: String::new(), enabled: false, delay_ms: 0.0, volume: 0.8, channel: Channel::Stereo }

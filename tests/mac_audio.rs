@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 
 use syncly::calibrate::Recording;
 use syncly::capture::{Capture, Link};
+use syncly::config::Change;
 use syncly::engine::{Command, Engine, Options, Source, State};
 use syncly::renderer::Shared;
-use syncly::{audio, clock, config};
+use syncly::{audio, clock};
 
 const OUTPUTS: [&str; 2] = ["BlackHole2ch_UID", "BlackHole16ch_UID"];
 
@@ -65,8 +66,9 @@ fn two_outputs_play_together() {
     });
     println!("{:#?}", engine.view().speakers.iter().map(|s| (&s.id, &s.settings.name)).collect::<Vec<_>>());
     for id in OUTPUTS {
-        let settings = config::Speaker { enabled: true, volume: 1.0, ..Default::default() };
-        engine.send(Command::Speaker(id.into(), settings));
+        for change in [Change::Volume(1.0), Change::Enabled(true)] {
+            engine.send(Command::Change(id.into(), change));
+        }
     }
     wait_for("both to start", 15.0, || {
         engine.view().speakers.iter().filter(|s| s.state == State::Ready).count() == OUTPUTS.len()

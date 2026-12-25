@@ -13,9 +13,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use syncly::config::Change;
 use syncly::engine::{Command as Tell, Engine, Options, Source, State, Timing, View};
 use syncly::resample::StreamResampler;
-use syncly::{audio, clock, config};
+use syncly::{audio, clock};
 
 /// (sink name, name on screen, sample rate, lag in ms that nothing reports)
 ///
@@ -270,8 +271,9 @@ fn mixed_brands_play_together() {
     assert_eq!(view.microphone.as_deref(), Some("laptop_mic"));
 
     for (sink, _, _, _) in SPEAKERS {
-        let settings = config::Speaker { enabled: true, volume: 1.0, ..Default::default() };
-        engine.send(Tell::Speaker(sink.into(), settings));
+        for change in [Change::Volume(1.0), Change::Enabled(true)] {
+            engine.send(Tell::Change(sink.into(), change));
+        }
     }
     wait_for("the speakers to start", 10.0, || all(&engine.view(), |s| s.state == State::Ready));
 
@@ -321,13 +323,16 @@ fn mixed_brands_play_together() {
         let state = |i: usize| view.speakers.iter().find(|s| s.id == SPEAKERS[i].0).map(|s| s.state.clone());
         state(2) == Some(State::Away) && state(0) == Some(State::Ready) && state(1) == Some(State::Ready)
     });
-    // And back: it plays again, but its lag is no longer known.
+    // And back: it plays again, but its lag is no longer known. Many systems also make a new speaker
+    // the default output, and it must not keep that.
     add_sink(SPEAKERS[2].0, SPEAKERS[2].1, SPEAKERS[2].2);
+    pactl(&["set-default-sink", SPEAKERS[2].0]).unwrap();
     wait_for("the speaker to return", 8.0, || {
         let view = engine.view();
         let back = view.speakers.iter().find(|s| s.id == SPEAKERS[2].0).unwrap();
         back.state == State::Ready && back.timing == Timing::Unknown
     });
+    wait_for("the default output to be taken back", 3.0, || pactl(&["get-default-sink"]).as_deref() == Some("syncly"));
 
     drop(engine);
     assert_eq!(pactl(&["get-default-sink"]).as_deref(), Some("laptop"), "the output is given back");
