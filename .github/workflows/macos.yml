@@ -5,7 +5,7 @@ on:
   push:
     tags: ["v*"]
     branches: ["**"]
-    paths: ["src/audio/macos.rs", "src/capture/macos.rs", "packaging/macos/**", ".github/workflows/macos.yml"]
+    paths: ["src/audio/macos.rs", "src/capture/macos.rs", "packaging/macos/**", "tests/mac_audio.rs", ".github/workflows/macos.yml"]
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -18,6 +18,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --lib
+      - run: brew install blackhole-2ch blackhole-16ch && sudo killall coreaudiod && sleep 5
+      - run: cargo test --test mac_audio -- --ignored --nocapture --test-threads 1
       - run: packaging/macos/build-app.sh
       - uses: actions/upload-artifact@v4
         with:

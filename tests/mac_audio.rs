@@ -1,0 +1,118 @@
+//! Runs the engine against real Core Audio devices: the BlackHole virtual outputs, which hand back
+//! whatever is played into them.
+//!
+//! `brew install blackhole-2ch blackhole-16ch`, then
+//! `cargo test --test mac_audio -- --ignored --nocapture`
+#![cfg(target_os = "macos")]
+
+use std::process::Command as Process;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use syncly::calibrate::Recording;
+use syncly::capture::{Capture, Link};
+use syncly::engine::{Command, Engine, Options, Source, State};
+use syncly::renderer::Shared;
+use syncly::{audio, clock, config};
+
+const OUTPUTS: [&str; 2] = ["BlackHole2ch_UID", "BlackHole16ch_UID"];
+
+fn wait_for(what: &str, seconds: f64, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed().as_secs_f64() < seconds, "gave up waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn listen(id: &str) -> (audio::Stream, Arc<Mutex<Recording>>) {
+    let recording = Arc::new(Mutex::new(Recording::new(48_000.0)));
+    let writer = recording.clone();
+    let start = move |rate| {
+        writer.lock().unwrap().rate = rate;
+        Box::new(move |samples: &[f32], channels: usize| {
+            writer.lock().unwrap().add(samples.iter().step_by(channels).copied(), clock::now());
+        }) as audio::Receive
+    };
+    (audio::record(id, start, Arc::new(AtomicBool::new(false))).unwrap(), recording)
+}
+
+/// When each knock began, in seconds.
+fn knocks(recording: &Recording) -> Vec<f64> {
+    let mut knocks = vec![];
+    let mut loud = -1e9;
+    for (i, s) in recording.samples.iter().enumerate() {
+        let time = recording.start + i as f64 / recording.rate;
+        if s.abs() > 0.1 {
+            if time - loud > 0.2 {
+                knocks.push(time);
+            }
+            loud = time;
+        }
+    }
+    knocks
+}
+
+#[test]
+#[ignore = "needs BlackHole; see the top of this file"]
+fn two_outputs_play_together() {
+    let dir = std::env::temp_dir().join(format!("syncly-mac-{}", std::process::id()));
+    let engine = Engine::start(Options { config_path: dir.join("settings.json"), settle_seconds: 1.0 });
+    wait_for("the outputs to be found", 10.0, || {
+        let view = engine.view();
+        OUTPUTS.iter().all(|id| view.speakers.iter().any(|s| s.id == *id))
+    });
+    println!("{:#?}", engine.view().speakers.iter().map(|s| (&s.id, &s.settings.name)).collect::<Vec<_>>());
+    for id in OUTPUTS {
+        let settings = config::Speaker { enabled: true, volume: 1.0, ..Default::default() };
+        engine.send(Command::Speaker(id.into(), settings));
+    }
+    wait_for("both to start", 15.0, || {
+        engine.view().speakers.iter().filter(|s| s.state == State::Ready).count() == OUTPUTS.len()
+    });
+    engine.send(Command::Play(Some(Source::Beat)));
+    std::thread::sleep(Duration::from_secs(3));
+    let ears = OUTPUTS.map(listen);
+    std::thread::sleep(Duration::from_secs(8));
+    let heard = ears.map(|(_stream, recording)| knocks(&recording.lock().unwrap()));
+    println!("knocks: {} and {}", heard[0].len(), heard[1].len());
+    assert!(heard[0].len() > 8);
+    let apart: Vec<f64> = heard[0]
+        .iter()
+        .filter_map(|t| heard[1].iter().map(|u| (u - t) * 1000.0).min_by(|a, b| a.abs().total_cmp(&b.abs())))
+        .filter(|ms| ms.abs() < 250.0)
+        .collect();
+    println!("apart, ms: {apart:.2?}");
+    // Two different devices have a fixed offset, which lining up removes. It must not wander.
+    let (low, high) = apart.iter().fold((f64::MAX, f64::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
+    assert!(high - low < 2.0, "wandered by {} ms", high - low);
+}
+
+/// Whether macOS lets a test capture sound depends on its privacy settings, so this reports what
+/// happened and only insists that starting works.
+#[test]
+#[ignore = "needs a sound output; see the top of this file"]
+fn other_apps_are_captured() {
+    let shared = Arc::new(Shared::new());
+    let link = Link::default();
+    let failed = Arc::new(AtomicBool::new(false));
+    // Syncly always has a speaker open before it captures.
+    let quiet = |_| Box::new(|block: &mut [f32], _| block.fill(0.0)) as audio::Render;
+    let _speaker = audio::play(OUTPUTS[1], quiet, failed).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let capture = Capture::start(shared.clone(), link.clone()).unwrap();
+    let mut player = Process::new("afplay").arg("/System/Library/Sounds/Submarine.aiff").spawn().unwrap();
+    let mut peak = 0.0f32;
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(100));
+        peak = peak.max(f32::from_bits(AtomicU32::load(&link.level, Ordering::Relaxed)));
+    }
+    let _ = player.wait();
+    let flowed = shared.ring.end() as f64 / 48_000.0;
+    println!("captured {flowed:.1} s of sound, loudest sample {peak:.3}, failed: {:?}", link.failed);
+    if peak == 0.0 {
+        println!("::warning::Capturing other apps gave silence here. Check it on a Mac where permission can be given");
+    }
+    drop(capture);
+}
