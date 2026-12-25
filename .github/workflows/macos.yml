@@ -6,6 +6,9 @@ on:
     tags: ["v*"]
     branches: ["**"]
     paths: ["src/audio/macos.rs", "src/capture/macos.rs", "packaging/macos/**", ".github/workflows/macos.yml"]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:

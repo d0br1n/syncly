@@ -5,8 +5,8 @@ use std::process::Command as Process;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Button, CentralPanel, Color32, ComboBox, CornerRadius, Frame, Layout, Margin, ProgressBar, RichText,
-    ScrollArea, Slider, Stroke, Ui, Vec2,
+    self, Align, Button, CentralPanel, Color32, ComboBox, CornerRadius, DragValue, Frame, Layout, Margin, ProgressBar,
+    Response, RichText, ScrollArea, Slider, Stroke, Ui, Vec2,
 };
 
 use crate::config::{self, MAX_DELAY_MS};
@@ -118,20 +118,16 @@ impl Panel {
                 ui.label(RichText::new(format!("{why}. Trying again shortly.")).color(BAD));
             }
             ui.horizontal(|ui| {
-                ui.add_sized([60.0, 20.0], egui::Label::new("Volume"));
                 let mut percent = settings.volume * 100.0;
-                let slider = Slider::new(&mut percent, 0.0..=100.0).fixed_decimals(0).suffix(" %");
-                if ui.add(slider).changed() {
+                if slider(ui, "Volume", &mut percent, 100.0, " %").changed() {
                     settings.volume = percent / 100.0;
                 }
             });
             egui::CollapsingHeader::new("Adjust by hand").id_salt(&speaker.id).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add_sized([60.0, 20.0], egui::Label::new("Delay"));
                     ui.spacing_mut().slider_width = 95.0;
-                    let slider =
-                        Slider::new(&mut settings.delay_ms, 0.0..=MAX_DELAY_MS).fixed_decimals(0).suffix(" ms");
-                    ui.add(slider).on_hover_text("If you hear this speaker before the others, add delay");
+                    slider(ui, "Delay", &mut settings.delay_ms, MAX_DELAY_MS, " ms")
+                        .on_hover_text("If you hear this speaker before the others, add delay");
                     for (label, step) in [("−5", -5.0), ("−1", -1.0), ("+1", 1.0), ("+5", 5.0)] {
                         if ui.small_button(label).clicked() {
                             settings.delay_ms = (settings.delay_ms + step).clamp(0.0, MAX_DELAY_MS);
@@ -139,15 +135,14 @@ impl Panel {
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.add_sized([60.0, 20.0], egui::Label::new("Plays"));
-                    ComboBox::from_id_salt((&speaker.id, "channel")).selected_text(name(settings.channel)).show_ui(
-                        ui,
-                        |ui| {
-                            for channel in [Channel::Stereo, Channel::Left, Channel::Right, Channel::Mono] {
-                                ui.selectable_value(&mut settings.channel, channel, name(channel));
-                            }
-                        },
-                    );
+                    let label = row_label(ui, "Plays");
+                    let picker = ComboBox::from_id_salt((&speaker.id, "channel")).selected_text(name(settings.channel));
+                    let picker = picker.show_ui(ui, |ui| {
+                        for channel in [Channel::Stereo, Channel::Left, Channel::Right, Channel::Mono] {
+                            ui.selectable_value(&mut settings.channel, channel, name(channel));
+                        }
+                    });
+                    picker.response.labelled_by(label.id);
                 });
             });
         });
@@ -243,18 +238,32 @@ fn line_up(ui: &mut Ui, view: &View, commands: &mut Vec<Command>) {
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Microphone");
+            let label = ui.label("Microphone");
             let current = view.microphones.iter().find(|m| Some(&m.id) == view.microphone.as_ref());
             let shown = current.map_or("None found", |m| m.name.as_str());
-            ComboBox::from_id_salt("microphone").selected_text(shown).width(260.0).truncate().show_ui(ui, |ui| {
+            let picker = ComboBox::from_id_salt("microphone").selected_text(shown).width(260.0).truncate();
+            let picker = picker.show_ui(ui, |ui| {
                 for m in &view.microphones {
                     if ui.selectable_label(Some(m) == current, &m.name).clicked() {
                         commands.push(Command::Microphone(m.id.clone()));
                     }
                 }
             });
+            picker.response.labelled_by(label.id);
         });
     });
+}
+
+fn row_label(ui: &mut Ui, text: &str) -> Response {
+    ui.add_sized([60.0, 20.0], egui::Label::new(text))
+}
+
+/// A slider from zero with its label in front and its value behind, both named for screen readers.
+fn slider(ui: &mut Ui, text: &str, value: &mut f32, max: f32, unit: &str) -> Response {
+    let label = row_label(ui, text);
+    let slider = ui.add(Slider::new(value, 0.0..=max).show_value(false)).labelled_by(label.id);
+    let number = DragValue::new(value).range(0.0..=max).fixed_decimals(0).suffix(unit);
+    slider | ui.add(number).labelled_by(label.id)
 }
 
 fn status(speaker: &SpeakerView, several: bool) -> (&'static str, Option<Color32>) {
