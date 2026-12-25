@@ -1,0 +1,340 @@
+//! Turns the shared timeline into the exact samples one speaker needs right now.
+//!
+//! Each speaker has its own hardware clock. The renderer compares where it is on the timeline with
+//! where it should be at the moment its next sample is heard, and nudges its playback rate by a few
+//! parts per million to stay there. Known changes, such as moving a delay slider, are applied at
+//! once with a short crossfade.
+
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::calibrate::Plan;
+use crate::clock::{Clock, Line};
+use crate::resample::Sinc;
+use crate::ring::{RATE, Ring};
+
+/// What all speakers share.
+pub struct Shared {
+    pub ring: Ring,
+    pub clock: Clock,
+    /// How far behind the source every speaker plays, in frames, so slow outputs can keep up.
+    pub headroom: AtomicI64,
+    /// While set, speakers play this instead of the timeline.
+    pub plan: Mutex<Option<Arc<Plan>>>,
+}
+
+impl Shared {
+    pub fn new() -> Self {
+        Self {
+            // About 10.9 seconds.
+            ring: Ring::new(1 << 19),
+            clock: Clock::new(),
+            headroom: AtomicI64::new((0.15 * RATE) as i64),
+            plan: Mutex::new(None),
+        }
+    }
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    #[default]
+    Stereo,
+    Left,
+    Right,
+    Mono,
+}
+
+impl Channel {
+    fn from_u8(v: u8) -> Self {
+        [Channel::Stereo, Channel::Left, Channel::Right, Channel::Mono][v as usize & 3]
+    }
+}
+
+/// One speaker's settings and live state, shared between the engine and its audio callback.
+#[derive(Default)]
+pub struct Control {
+    delay_ms: AtomicU32,
+    gain: AtomicU32,
+    channel: AtomicU8,
+    /// Frames the source was late by, the last time this speaker ran dry. The engine clears it.
+    pub starved: AtomicI64,
+    /// How long after the callback the device says the sound is heard, in microseconds.
+    pub device_latency_us: AtomicI64,
+    /// Smoothed distance from the ideal position, in microseconds.
+    pub error_us: AtomicI64,
+    pub locked: AtomicBool,
+    pub failed: AtomicBool,
+}
+
+impl Control {
+    pub fn set(&self, delay_ms: f32, gain: f32, channel: Channel) {
+        self.delay_ms.store(delay_ms.to_bits(), Ordering::Relaxed);
+        self.gain.store(gain.to_bits(), Ordering::Relaxed);
+        self.channel.store(channel as u8, Ordering::Relaxed);
+    }
+}
+
+/// How long the loop watches the device before it starts playing.
+const SETTLE_SECONDS: f64 = 0.4;
+const CROSSFADE_FRAMES: u32 = 480;
+/// Beyond this the position is corrected with a jump instead of a rate change.
+const JUMP_FRAMES: f64 = 0.008 * RATE;
+/// Loop tuning: natural frequency about 0.02 Hz, critically damped, behind a 1 s low-pass.
+const KP: f64 = 0.25;
+const KI: f64 = 0.0158;
+const SMOOTHING_SECONDS: f64 = 1.0;
+/// 0.1 %: under two cents of pitch.
+const MAX_CORRECTION: f64 = 1e-3;
+
+pub struct Renderer {
+    shared: Arc<Shared>,
+    control: Arc<Control>,
+    index: usize,
+    device_rate: f64,
+    channels: usize,
+    sinc: Sinc,
+    line: Line,
+    plan: Option<Arc<Plan>>,
+    /// Timeline position of the next output sample.
+    pos: f64,
+    /// `headroom + delay` in effect, in frames.
+    offset: f64,
+    settle: Option<Settle>,
+    started: bool,
+    smoothed: f64,
+    integral: f64,
+    fade: Option<(f64, u32)>,
+    gain: f32,
+}
+
+/// Averages the distance from the target for a moment before acting on it.
+#[derive(Default)]
+struct Settle {
+    seconds: f64,
+    sum: f64,
+    count: u32,
+    /// Whether audio keeps playing meanwhile. Not at the start, when the position means nothing.
+    audible: bool,
+}
+
+impl Renderer {
+    pub fn new(shared: Arc<Shared>, control: Arc<Control>, index: usize, device_rate: f64, channels: usize) -> Self {
+        let line = shared.clock.get();
+        Self {
+            shared,
+            control,
+            index,
+            device_rate,
+            channels,
+            sinc: Sinc::new(RATE / device_rate),
+            line,
+            plan: None,
+            pos: 0.0,
+            offset: 0.0,
+            settle: None,
+            started: false,
+            smoothed: 0.0,
+            integral: 0.0,
+            fade: None,
+            gain: 0.0,
+        }
+    }
+
+    /// Fill `out` (interleaved). `heard_at` is when its first frame leaves the device.
+    pub fn render(&mut self, out: &mut [f32], heard_at: f64) {
+        let frames = out.len() / self.channels;
+        let dt = frames as f64 / self.device_rate;
+        if let Some(line) = self.shared.clock.try_get() {
+            self.line = line;
+        }
+        if let Ok(plan) = self.shared.plan.try_lock() {
+            if plan.as_ref().map(Arc::as_ptr) != self.plan.as_ref().map(Arc::as_ptr) {
+                self.plan = plan.clone();
+            }
+        }
+
+        // During calibration every speaker plays undelayed, so what the microphone hears is each
+        // speaker's own lag.
+        let delay = if self.plan.is_some() {
+            0.0
+        } else {
+            f32::from_bits(self.control.delay_ms.load(Ordering::Relaxed)) as f64 * RATE / 1000.0
+        };
+        let offset = self.shared.headroom.load(Ordering::Relaxed) as f64 + delay;
+        let target = self.line.frame_at(heard_at) - offset;
+        let playing = self.follow(target, offset, dt);
+
+        let nominal = RATE / self.device_rate;
+        let correction = ((KP * self.smoothed + self.integral) / RATE).clamp(-MAX_CORRECTION, MAX_CORRECTION);
+        let step = nominal * (1.0 + correction);
+
+        let (wanted_gain, channel) = if self.plan.is_some() {
+            (1.0, Channel::Mono)
+        } else {
+            (
+                f32::from_bits(self.control.gain.load(Ordering::Relaxed)),
+                Channel::from_u8(self.control.channel.load(Ordering::Relaxed)),
+            )
+        };
+        let wanted_gain = if playing { wanted_gain } else { 0.0 };
+        let glide = 1.0 - (-1.0 / (0.01 * self.device_rate)).exp() as f32;
+
+        for frame in out.chunks_exact_mut(self.channels) {
+            self.gain += (wanted_gain - self.gain) * glide;
+            let mut s = self.fetch(self.pos);
+            if let Some((old, left)) = self.fade {
+                let old_sample = self.fetch(old);
+                let mix = left as f32 / CROSSFADE_FRAMES as f32;
+                s = [0, 1].map(|c| s[c] + (old_sample[c] - s[c]) * mix);
+                self.fade = (left > 1).then_some((old + step, left - 1));
+            }
+            self.pos += step;
+            let mono = (s[0] + s[1]) * 0.5;
+            let s = match channel {
+                Channel::Stereo if self.channels == 1 => [mono; 2],
+                Channel::Stereo => s,
+                Channel::Left => [s[0]; 2],
+                Channel::Right => [s[1]; 2],
+                Channel::Mono => [mono; 2],
+            };
+            for (c, sample) in frame.iter_mut().enumerate() {
+                *sample = if c < 2 { (s[c] * self.gain).clamp(-1.0, 1.0) } else { 0.0 };
+            }
+        }
+
+        if self.plan.is_none() {
+            let missing = self.pos as i64 + Sinc::LOOKAHEAD - self.shared.ring.end();
+            if missing > 0 {
+                self.control.starved.fetch_max(missing, Ordering::Relaxed);
+            }
+        }
+        self.control.error_us.store((self.smoothed / RATE * 1e6) as i64, Ordering::Relaxed);
+        self.control.locked.store(playing, Ordering::Relaxed);
+    }
+
+    /// Update the loop. Returns whether the position is settled enough to be heard.
+    fn follow(&mut self, target: f64, offset: f64, dt: f64) -> bool {
+        if !self.started {
+            self.started = true;
+            self.pos = target;
+            self.offset = offset;
+            self.settle = Some(Settle::default());
+        }
+        if self.offset != offset {
+            // A change we made ourselves is known exactly, so the loop never has to discover it.
+            self.jump(self.offset - offset);
+            self.offset = offset;
+        }
+
+        let error = target - self.pos;
+        if let Some(settle) = &mut self.settle {
+            settle.sum += error;
+            settle.count += 1;
+            settle.seconds += dt;
+            let audible = settle.audible;
+            if settle.seconds < SETTLE_SECONDS {
+                return audible;
+            }
+            let distance = settle.sum / settle.count as f64;
+            self.settle = None;
+            self.smoothed = 0.0;
+            self.jump(distance);
+            return true;
+        }
+
+        self.smoothed += (error - self.smoothed) * (1.0 - (-dt / SMOOTHING_SECONDS).exp());
+        if self.smoothed.abs() > JUMP_FRAMES {
+            // The device skipped or stalled. Measure where it is now, then jump there.
+            self.settle = Some(Settle { audible: true, ..Settle::default() });
+            self.smoothed = 0.0;
+            return true;
+        }
+        let limit = MAX_CORRECTION * RATE;
+        self.integral = (self.integral + KI * self.smoothed * dt).clamp(-limit, limit);
+        true
+    }
+
+    fn jump(&mut self, frames: f64) {
+        self.fade = Some((self.pos, CROSSFADE_FRAMES));
+        self.pos += frames;
+    }
+
+    fn fetch(&self, pos: f64) -> [f32; 2] {
+        match &self.plan {
+            Some(plan) => self.sinc.at(pos, |f| [plan.sample(self.index, f); 2]),
+            None => self.sinc.at(pos, |f| self.shared.ring.get(f)),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Renderer {
+    pub fn position(&self) -> f64 {
+        self.pos
+    }
+
+    pub fn offset_frames(&self) -> f64 {
+        self.offset
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::{Room, Speaker};
+
+    #[test]
+    fn speakers_with_wrong_clocks_stay_together() {
+        let mut room = Room::new(
+            vec![
+                Speaker { ppm: 150.0, jitter: 0.006, ..Speaker::default() },
+                Speaker { ppm: -120.0, rate: 44_100.0, reported: 0.18, ..Speaker::default() },
+            ],
+            1,
+        );
+        let mut worst = [0.0f64; 2];
+        // Uncorrected they would be 81 ms apart by the end.
+        room.run(300.0, |i, time, ms| {
+            if time > 60.0 {
+                worst[i] = worst[i].max(ms.abs());
+            }
+        });
+        println!("worst error after settling: {worst:?} ms");
+        assert!(worst.iter().all(|w| *w < 0.5), "{worst:?}");
+    }
+
+    #[test]
+    fn a_delay_change_is_exact_and_immediate() {
+        let mut room = Room::new(vec![Speaker::default()], 2);
+        room.run(30.0, |_, _, _| {});
+        let before = room.speakers[0].2.position();
+        room.speakers[0].1.set(137.0, 1.0, Channel::Stereo);
+        let mut errors = vec![];
+        room.run(30.5, |_, _, ms| errors.push(ms));
+        let moved = 0.5 * RATE - (room.speakers[0].2.position() - before);
+        assert!((moved / RATE * 1000.0 - 137.0).abs() < 0.5, "moved {moved} frames");
+        assert!(errors.iter().all(|e| e.abs() < 1.0), "{errors:?}");
+    }
+
+    #[test]
+    fn recovers_when_the_device_stalls() {
+        let mut room = Room::new(vec![Speaker::default()], 3);
+        room.run(20.0, |_, _, _| {});
+        // The device loses 100 ms: from now on everything is heard that much later.
+        room.speakers[0].0.reported += 0.1;
+        let mut last = 0.0f64;
+        room.run(25.0, |_, time, ms| {
+            if time > 22.0 {
+                last = last.max(ms.abs());
+            }
+        });
+        assert!(last < 1.0, "still {last} ms off two seconds later");
+    }
+}
