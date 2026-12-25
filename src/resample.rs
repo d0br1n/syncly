@@ -82,12 +82,7 @@ pub struct StreamResampler {
 impl StreamResampler {
     pub fn new(input_rate: f64, output_rate: f64) -> Self {
         let step = input_rate / output_rate;
-        Self {
-            sinc: Sinc::new(step),
-            step,
-            pos: HALF as f64,
-            history: vec![[0.0; 2]; HALF],
-        }
+        Self { sinc: Sinc::new(step), step, pos: HALF as f64, history: vec![[0.0; 2]; HALF] }
     }
 
     pub fn push(&mut self, frame: [f32; 2], mut emit: impl FnMut([f32; 2])) {

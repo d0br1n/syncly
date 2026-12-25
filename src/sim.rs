@@ -72,18 +72,11 @@ impl Room {
             .map(|(i, s)| {
                 let control = Arc::new(Control::default());
                 control.set(0.0, 1.0, Default::default());
-                let renderer = Renderer::new(shared.clone(), control.clone(), i, s.rate, 1);
+                let renderer = Renderer::new(shared.clone(), control.clone(), i, s.rate);
                 (s, control, renderer)
             })
             .collect();
-        Self {
-            shared,
-            speakers,
-            rng: Rng::new(seed),
-            played: vec![vec![]; count],
-            blocks: vec![0; count],
-            began: 0.0,
-        }
+        Self { shared, speakers, rng: Rng::new(seed), played: vec![vec![]; count], blocks: vec![0; count], began: 0.0 }
     }
 
     fn block_time(speaker: &Speaker, block: u64) -> f64 {
@@ -96,14 +89,14 @@ impl Room {
         self.began = f64::INFINITY;
         for (i, (speaker, _, renderer)) in self.speakers.iter_mut().enumerate() {
             self.played[i].clear();
-            let mut out = [0.0f32; BLOCK];
+            let mut out = [0.0f32; BLOCK * 2];
             loop {
                 let time = Self::block_time(speaker, self.blocks[i]);
                 if time >= until {
                     break;
                 }
                 renderer.render(&mut out, time + self.rng.uniform() * speaker.jitter + speaker.reported);
-                self.played[i].extend_from_slice(&out);
+                self.played[i].extend(out.iter().step_by(2));
                 self.blocks[i] += 1;
                 let ideal = self.shared.clock.get().frame_at(time + speaker.reported + speaker.jitter / 2.0);
                 let next = ideal + BLOCK as f64 * RATE / speaker.rate - renderer.offset_frames();

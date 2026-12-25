@@ -68,10 +68,7 @@ impl Ring {
             return [0.0; 2];
         }
         let slot = self.slot(frame);
-        [
-            f32::from_bits(slot[0].load(Ordering::Relaxed)),
-            f32::from_bits(slot[1].load(Ordering::Relaxed)),
-        ]
+        [f32::from_bits(slot[0].load(Ordering::Relaxed)), f32::from_bits(slot[1].load(Ordering::Relaxed))]
     }
 }
 

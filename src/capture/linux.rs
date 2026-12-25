@@ -6,20 +6,23 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 
 use super::{Link, feed_from};
-use crate::devices::{self, VIRTUAL_SINK};
+use crate::audio;
 use crate::renderer::Shared;
 
+/// The name of the virtual output.
+pub const VIRTUAL_SINK: &str = "syncly";
+
+const LABEL: &str = "sink_properties=device.description=Syncly";
+
 pub struct Capture {
-    _stream: cpal::Stream,
+    _stream: audio::Stream,
     _sink: VirtualSink,
 }
 
 impl Capture {
-    pub fn start(host: &cpal::Host, shared: Arc<Shared>, link: Link) -> Result<Self> {
+    pub fn start(shared: Arc<Shared>, link: Link) -> Result<Self> {
         let sink = VirtualSink::create()?;
-        let monitor = devices::by_id(host, &format!("{VIRTUAL_SINK}.monitor"))
-            .context("The Syncly output was created but cannot be read")?;
-        let stream = feed_from(&monitor, shared, link)?;
+        let stream = feed_from(&format!("{VIRTUAL_SINK}.monitor"), shared, link)?;
         Ok(Self { _stream: stream, _sink: sink })
     }
 }
@@ -32,14 +35,11 @@ struct VirtualSink {
 impl VirtualSink {
     fn create() -> Result<Self> {
         let previous_default = pactl(&["get-default-sink"])?;
-        let module = pactl(&[
-            "load-module",
-            "module-null-sink",
-            &format!("sink_name={VIRTUAL_SINK}"),
-            "rate=48000",
-            "channels=2",
-            "sink_properties=device.description=Syncly",
-        ])?;
+        let name = format!("sink_name={VIRTUAL_SINK}");
+        let base = ["load-module", "module-null-sink", &name, "rate=48000", "channels=2", LABEL];
+        // Without `norewinds` PulseAudio may hand sound over in two-second lumps. Versions before
+        // 15 do not know the option.
+        let module = pactl(&[&base[..], &["norewinds=1"]].concat()).or_else(|_| pactl(&base))?;
         let sink = Self { module, previous_default };
         pactl(&["set-default-sink", VIRTUAL_SINK])?;
         Ok(sink)

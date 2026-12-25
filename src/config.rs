@@ -13,6 +13,8 @@ pub const MAX_DELAY_MS: f32 = 1000.0;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Speaker {
+    /// Shown while the speaker is away.
+    pub name: String,
     pub enabled: bool,
     pub delay_ms: f32,
     /// 0 to 1.
@@ -22,7 +24,7 @@ pub struct Speaker {
 
 impl Default for Speaker {
     fn default() -> Self {
-        Self { enabled: false, delay_ms: 0.0, volume: 0.8, channel: Channel::Stereo }
+        Self { name: String::new(), enabled: false, delay_ms: 0.0, volume: 0.8, channel: Channel::Stereo }
     }
 }
 
@@ -70,7 +72,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("syncly-config-{}", std::process::id()));
         let path = dir.join("nested").join("settings.json");
         let mut config = Config::default();
-        let speaker = Speaker { enabled: true, delay_ms: 183.5, volume: 0.4, channel: Channel::Left };
+        let speaker =
+            Speaker { name: "JBL".into(), enabled: true, delay_ms: 183.5, volume: 0.4, channel: Channel::Left };
         config.speakers.insert("jbl".into(), speaker);
         config.save(&path).unwrap();
         assert_eq!(Config::load(&path), config);

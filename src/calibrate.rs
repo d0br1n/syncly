@@ -18,7 +18,7 @@ const HIGH_HZ: f64 = 8_000.0;
 const CHIRP_SECONDS: f64 = 0.15;
 const CHIRP_LEVEL: f64 = 0.5;
 /// Long enough for the slowest speaker's chirp to die away before the next one plays.
-const SLOT_SECONDS: f64 = 1.2;
+const SLOT_SECONDS: f64 = 1.3;
 const ROUNDS: usize = 4;
 /// Many speakers sleep during silence and swallow the first moments after it.
 const WAKE_SECONDS: f64 = 2.0;
@@ -26,7 +26,7 @@ const WAKE_GAP_SECONDS: f64 = 0.8;
 /// Lags searched, relative to when the chirp should be heard. Below zero because the start of the
 /// recording is only known roughly.
 const EARLIEST: f64 = -0.2;
-const LATEST: f64 = 0.75;
+const LATEST: f64 = 0.95;
 /// A chirp must stand out from the background by this much (20 dB).
 const MIN_PEAK_TO_NOISE: f64 = 10.0;
 /// A reflection can be louder than the direct sound but never earlier, so an earlier peak wins if
@@ -42,13 +42,14 @@ pub struct Plan {
     start: i64,
     /// Speaker index for each turn within a round.
     order: Vec<usize>,
-    chirp: Vec<f32>,
+    /// Turns alternate between these, so a very late speaker is not mistaken for the next one.
+    chirps: [Vec<f32>; 2],
 }
 
 impl Plan {
     pub fn new(start: i64, order: Vec<usize>) -> Self {
-        let chirp = chirp(RATE).iter().map(|c| (c.re * CHIRP_LEVEL) as f32).collect();
-        Self { start, order, chirp }
+        let chirps = chirps(RATE).map(|c| c.iter().map(|c| (c.re * CHIRP_LEVEL) as f32).collect());
+        Self { start, order, chirps }
     }
 
     fn slot_frames() -> i64 {
@@ -59,6 +60,7 @@ impl Plan {
         self.start + ((WAKE_SECONDS + WAKE_GAP_SECONDS) * RATE) as i64
     }
 
+    /// The first frame after everything has been played.
     pub fn end(&self) -> i64 {
         self.first_slot() + Self::slot_frames() * (ROUNDS * self.order.len()) as i64
     }
@@ -84,15 +86,16 @@ impl Plan {
             return 0.0;
         }
         let i = (since_slots % Self::slot_frames()) as usize;
-        self.chirp.get(i).copied().unwrap_or(0.0)
+        self.chirps[turn % 2].get(i).copied().unwrap_or(0.0)
     }
 }
 
-/// A logarithmic sweep with soft edges, as an analytic signal so matching it yields an envelope.
-fn chirp(rate: f64) -> Vec<Complex<f64>> {
+/// A logarithmic sweep with soft edges, rising and falling. They are analytic signals, so matching
+/// them yields an envelope.
+fn chirps(rate: f64) -> [Vec<Complex<f64>>; 2] {
     let n = (CHIRP_SECONDS * rate) as usize;
     let ratio = (HIGH_HZ / LOW_HZ).ln();
-    (0..n)
+    let rising: Vec<_> = (0..n)
         .map(|i| {
             let x = i as f64 / n as f64;
             let phase = TAU * LOW_HZ * CHIRP_SECONDS / ratio * ((x * ratio).exp() - 1.0);
@@ -100,7 +103,9 @@ fn chirp(rate: f64) -> Vec<Complex<f64>> {
             let taper = 0.5 - 0.5 * (std::f64::consts::PI * edge).cos();
             Complex::from_polar(taper, phase)
         })
-        .collect()
+        .collect();
+    let falling = rising.iter().rev().map(|c| c.conj()).collect();
+    [rising, falling]
 }
 
 /// A microphone recording. `start` is the time of its first sample, give or take 0.1 s.
@@ -110,10 +115,26 @@ pub struct Recording {
     pub start: f64,
 }
 
+impl Recording {
+    pub fn new(rate: f64) -> Self {
+        Self { samples: vec![], rate, start: f64::INFINITY }
+    }
+
+    /// Add a block that arrived at `time`. Blocks can be late, for example when a microphone
+    /// starts with a backlog, but never early. So the most prompt one dates the recording.
+    pub fn add(&mut self, block: impl IntoIterator<Item = f32>, time: f64) {
+        self.samples.extend(block);
+        self.start = self.start.min(time - self.samples.len() as f64 / self.rate);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Lag {
     /// Later than the fastest speaker by `ms`, with rounds agreeing to within `spread_ms`.
-    Measured { ms: f64, spread_ms: f64 },
+    Measured {
+        ms: f64,
+        spread_ms: f64,
+    },
     NotHeard,
     /// Heard, but at a different lag each round.
     Unsteady,
@@ -128,7 +149,7 @@ pub fn measure(plan: &Plan, line: Line, headroom: f64, rec: &Recording) -> Vec<L
     for turn in 0..ROUNDS * speakers {
         let frame = plan.first_slot() + Plan::slot_frames() * turn as i64;
         let due = line.time_of(frame as f64 + headroom) - rec.start;
-        if let Some(lag) = finder.find(&rec.samples, due) {
+        if let Some(lag) = finder.find(&rec.samples, due, turn) {
             arrivals[turn % speakers].push((due, lag));
         }
     }
@@ -178,24 +199,26 @@ pub fn measure(plan: &Plan, line: Line, headroom: f64, rec: &Recording) -> Vec<L
         .collect()
 }
 
-/// Matched filter for the chirp.
+/// Matched filter for the chirps.
 struct Finder {
     rate: f64,
     size: usize,
-    template: Vec<Complex<f64>>,
+    templates: [Vec<Complex<f64>>; 2],
 }
 
 impl Finder {
     fn new(rate: f64) -> Self {
         let size = (((LATEST - EARLIEST + CHIRP_SECONDS) * rate) as usize + 1).next_power_of_two();
-        let mut template = chirp(rate);
-        template.resize(size, Complex::default());
-        FftPlanner::new().plan_fft_forward(size).process(&mut template);
-        Self { rate, size, template }
+        let templates = chirps(rate).map(|mut chirp| {
+            chirp.resize(size, Complex::default());
+            FftPlanner::new().plan_fft_forward(size).process(&mut chirp);
+            chirp
+        });
+        Self { rate, size, templates }
     }
 
-    /// How long after `due` (seconds into the recording) the chirp arrives.
-    fn find(&self, samples: &[f32], due: f64) -> Option<f64> {
+    /// How long after `due` (seconds into the recording) this turn's chirp arrives.
+    fn find(&self, samples: &[f32], due: f64, turn: usize) -> Option<f64> {
         let first = ((due + EARLIEST) * self.rate).round() as i64;
         let lags = ((LATEST - EARLIEST) * self.rate) as usize;
         let span = lags + (CHIRP_SECONDS * self.rate) as usize;
@@ -208,7 +231,7 @@ impl Finder {
             .collect();
         let mut planner = FftPlanner::new();
         planner.plan_fft_forward(self.size).process(&mut buf);
-        for (b, t) in buf.iter_mut().zip(&self.template) {
+        for (b, t) in buf.iter_mut().zip(&self.templates[turn % 2]) {
             *b *= t.conj();
         }
         planner.plan_fft_inverse(self.size).process(&mut buf);
@@ -222,9 +245,8 @@ impl Finder {
         }
         let from = top.saturating_sub((REFLECTION_SECONDS * self.rate) as usize).max(1);
         let floor = (peak * DIRECT_RATIO).max(noise * MIN_PEAK_TO_NOISE * 0.5);
-        let direct = (from..top)
-            .find(|&i| env[i] >= floor && env[i] >= env[i - 1] && env[i] >= env[i + 1])
-            .unwrap_or(top);
+        let direct =
+            (from..top).find(|&i| env[i] >= floor && env[i] >= env[i - 1] && env[i] >= env[i + 1]).unwrap_or(top);
         Some((first + direct as i64) as f64 / self.rate - due)
     }
 }
@@ -286,12 +308,37 @@ mod tests {
     }
 
     #[test]
+    fn a_backlog_does_not_shift_the_recording() {
+        let mut recording = Recording::new(1000.0);
+        // One second of old sound arrives at once, then blocks arrive on time or a little late.
+        for _ in 0..10 {
+            recording.add([0.0; 100], 6.0);
+        }
+        for i in 1..=20 {
+            recording.add([0.0; 100], 6.0 + i as f64 * 0.1 + if i % 3 == 0 { 0.0 } else { 0.02 });
+        }
+        assert!((recording.start - 5.0).abs() < 1e-9, "{}", recording.start);
+    }
+
+    #[test]
     fn a_silent_speaker_is_reported_not_guessed() {
         let mut speakers = mixed_brands();
         speakers[1].level = 0.0;
         let lags = calibrate(&mut Room::new(speakers, 4), 0.02);
         assert_eq!(lags[1], Lag::NotHeard);
         assert!(matches!(lags[0], Lag::Measured { .. }) && matches!(lags[2], Lag::Measured { .. }), "{lags:?}");
+    }
+
+    #[test]
+    fn a_speaker_later_than_a_whole_turn_is_not_mistaken_for_another() {
+        for late in [1.2, 1.4, 2.0] {
+            let mut speakers = mixed_brands();
+            speakers[1].hidden = late;
+            let lags = calibrate(&mut Room::new(speakers, 8), 0.01);
+            assert!(matches!(lags[1], Lag::NotHeard | Lag::Unsteady), "{late} s late: {lags:?}");
+            let Lag::Measured { ms, .. } = lags[2] else { panic!("{late} s late: {lags:?}") };
+            assert!((ms - 288.5).abs() < 1.0, "{late} s late: {lags:?}");
+        }
     }
 
     #[test]

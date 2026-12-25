@@ -20,20 +20,22 @@ use objc2_core_foundation::CFDictionary;
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
 
 use super::{Link, feed_from};
-use crate::devices;
+use crate::audio;
 use crate::renderer::Shared;
+
+/// How the private capture device's id begins.
+pub const DEVICE_ID: &str = "app.syncly.capture";
 
 pub struct Capture {
     // Dropped in this order: stop reading, then remove what was being read.
-    _stream: cpal::Stream,
+    _stream: audio::Stream,
     _tap: Tap,
 }
 
 impl Capture {
-    pub fn start(host: &cpal::Host, shared: Arc<Shared>, link: Link) -> Result<Self> {
+    pub fn start(shared: Arc<Shared>, link: Link) -> Result<Self> {
         let tap = Tap::create()?;
-        let device = devices::by_id(host, &tap.uid).context("macOS did not make the captured sound available")?;
-        let stream = feed_from(&device, shared, link)?;
+        let stream = feed_from(&tap.uid, shared, link).context("macOS did not make the captured sound available")?;
         Ok(Self { _stream: stream, _tap: tap })
     }
 }
@@ -57,7 +59,7 @@ impl Tap {
             description.setName(&NSString::from_str("Syncly"));
         }
 
-        let uid = format!("com.klusai.syncly.capture.{}", std::process::id());
+        let uid = format!("{DEVICE_ID}.{}", std::process::id());
         let mut created = Self { tap: 0, device: 0, uid };
         check("capture the computer's sound", unsafe {
             AudioHardwareCreateProcessTap(Some(&description), &mut created.tap)

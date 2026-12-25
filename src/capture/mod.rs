@@ -1,9 +1,10 @@
 //! Takes over the computer's sound: whatever is playing goes onto the timeline, and is no longer
 //! heard directly from the computer.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use crate::audio;
 use crate::clock::{BlockClock, now};
 use crate::renderer::Shared;
 use crate::resample::StreamResampler;
@@ -18,6 +19,10 @@ mod platform;
 
 /// Dropping it gives the computer its sound back.
 pub use platform::Capture;
+#[cfg(target_os = "macos")]
+pub use platform::DEVICE_ID;
+#[cfg(target_os = "linux")]
+pub use platform::VIRTUAL_SINK;
 /// Undoes what a crashed run may have left behind.
 pub use platform::repair;
 
@@ -96,12 +101,14 @@ impl Feed {
     }
 }
 
-/// Reads a cpal input device into the feed.
-fn feed_from(device: &cpal::Device, shared: Arc<Shared>, link: Link) -> anyhow::Result<cpal::Stream> {
+/// Reads an input device into the feed.
+fn feed_from(id: &str, shared: Arc<Shared>, link: Link) -> anyhow::Result<audio::Stream> {
     let failed = link.failed.clone();
-    let rate = crate::streams::input_config(device)?.sample_rate() as f64;
-    let mut feed = Feed::new(shared, link, rate);
-    crate::streams::open_input(device, move |samples, channels| feed.block(samples, channels), failed)
+    let start = move |rate| {
+        let mut feed = Feed::new(shared, link, rate);
+        Box::new(move |samples: &[f32], channels| feed.block(samples, channels)) as audio::Receive
+    };
+    audio::record(id, start, failed)
 }
 
 #[cfg(test)]

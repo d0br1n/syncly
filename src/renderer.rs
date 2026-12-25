@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::calibrate::Plan;
-use crate::clock::{Clock, Line};
+use crate::clock::{Clock, Line, now};
 use crate::resample::Sinc;
 use crate::ring::{RATE, Ring};
 
@@ -65,7 +65,7 @@ pub struct Control {
     channel: AtomicU8,
     /// Frames the source was late by, the last time this speaker ran dry. The engine clears it.
     pub starved: AtomicI64,
-    /// How long after the callback the device says the sound is heard, in microseconds.
+    /// How far ahead of being heard the device asks for sound, in microseconds.
     pub device_latency_us: AtomicI64,
     /// Smoothed distance from the ideal position, in microseconds.
     pub error_us: AtomicI64,
@@ -83,6 +83,8 @@ impl Control {
 
 /// How long the loop watches the device before it starts playing.
 const SETTLE_SECONDS: f64 = 0.4;
+/// A step this large between two blocks means the device is not running steadily yet.
+const UNSETTLED_FRAMES: f64 = 0.015 * RATE;
 const CROSSFADE_FRAMES: u32 = 480;
 /// Beyond this the position is corrected with a jump instead of a rate change.
 const JUMP_FRAMES: f64 = 0.008 * RATE;
@@ -90,15 +92,16 @@ const JUMP_FRAMES: f64 = 0.008 * RATE;
 const KP: f64 = 0.25;
 const KI: f64 = 0.0158;
 const SMOOTHING_SECONDS: f64 = 1.0;
-/// 0.1 %: under two cents of pitch.
-const MAX_CORRECTION: f64 = 1e-3;
+/// 0.2 %: about three cents of pitch, and far more than any real clock is off by.
+const MAX_CORRECTION: f64 = 2e-3;
+/// About -74 dB: inaudible, but keeps speakers from sleeping, which would change their lag.
+const KEEP_AWAKE_LEVEL: f32 = 2e-4;
 
 pub struct Renderer {
     shared: Arc<Shared>,
     control: Arc<Control>,
     index: usize,
     device_rate: f64,
-    channels: usize,
     sinc: Sinc,
     line: Line,
     plan: Option<Arc<Plan>>,
@@ -112,6 +115,7 @@ pub struct Renderer {
     integral: f64,
     fade: Option<(f64, u32)>,
     gain: f32,
+    noise: u32,
 }
 
 /// Averages the distance from the target for a moment before acting on it.
@@ -120,19 +124,20 @@ struct Settle {
     seconds: f64,
     sum: f64,
     count: u32,
+    /// The latest distance.
+    last: f64,
     /// Whether audio keeps playing meanwhile. Not at the start, when the position means nothing.
     audible: bool,
 }
 
 impl Renderer {
-    pub fn new(shared: Arc<Shared>, control: Arc<Control>, index: usize, device_rate: f64, channels: usize) -> Self {
+    pub fn new(shared: Arc<Shared>, control: Arc<Control>, index: usize, device_rate: f64) -> Self {
         let line = shared.clock.get();
         Self {
             shared,
             control,
             index,
             device_rate,
-            channels,
             sinc: Sinc::new(RATE / device_rate),
             line,
             plan: None,
@@ -144,12 +149,15 @@ impl Renderer {
             integral: 0.0,
             fade: None,
             gain: 0.0,
+            noise: 1,
         }
     }
 
-    /// Fill `out` (interleaved). `heard_at` is when its first frame leaves the device.
+    /// Fill `out` (interleaved stereo). `heard_at` is when its first frame leaves the device.
     pub fn render(&mut self, out: &mut [f32], heard_at: f64) {
-        let frames = out.len() / self.channels;
+        let ahead = ((heard_at - now()) * 1e6) as i64;
+        self.control.device_latency_us.store(ahead, Ordering::Relaxed);
+        let frames = out.len() / 2;
         let dt = frames as f64 / self.device_rate;
         if let Some(line) = self.shared.clock.try_get() {
             self.line = line;
@@ -186,7 +194,7 @@ impl Renderer {
         let wanted_gain = if playing { wanted_gain } else { 0.0 };
         let glide = 1.0 - (-1.0 / (0.01 * self.device_rate)).exp() as f32;
 
-        for frame in out.chunks_exact_mut(self.channels) {
+        for frame in out.chunks_exact_mut(2) {
             self.gain += (wanted_gain - self.gain) * glide;
             let mut s = self.fetch(self.pos);
             if let Some((old, left)) = self.fade {
@@ -198,14 +206,17 @@ impl Renderer {
             self.pos += step;
             let mono = (s[0] + s[1]) * 0.5;
             let s = match channel {
-                Channel::Stereo if self.channels == 1 => [mono; 2],
                 Channel::Stereo => s,
                 Channel::Left => [s[0]; 2],
                 Channel::Right => [s[1]; 2],
                 Channel::Mono => [mono; 2],
             };
+            self.noise ^= self.noise << 13;
+            self.noise ^= self.noise >> 17;
+            self.noise ^= self.noise << 5;
+            let hiss = (self.noise as i32 as f32 / i32::MAX as f32) * KEEP_AWAKE_LEVEL;
             for (c, sample) in frame.iter_mut().enumerate() {
-                *sample = if c < 2 { (s[c] * self.gain).clamp(-1.0, 1.0) } else { 0.0 };
+                *sample = (s[c] * self.gain + hiss).clamp(-1.0, 1.0);
             }
         }
 
@@ -235,6 +246,11 @@ impl Renderer {
 
         let error = target - self.pos;
         if let Some(settle) = &mut self.settle {
+            if settle.count > 0 && (error - settle.last).abs() > UNSETTLED_FRAMES {
+                // Devices ask for the first blocks before they really start, so start over.
+                *settle = Settle { audible: settle.audible, ..Settle::default() };
+            }
+            settle.last = error;
             settle.sum += error;
             settle.count += 1;
             settle.seconds += dt;
@@ -308,6 +324,20 @@ mod tests {
         });
         println!("worst error after settling: {worst:?} ms");
         assert!(worst.iter().all(|w| *w < 0.5), "{worst:?}");
+    }
+
+    #[test]
+    fn nothing_is_heard_until_a_device_that_starts_late_is_in_place() {
+        let mut room = Room::new(vec![Speaker::default()], 7);
+        // The first blocks are requested right away, but sound only starts 0.3 s later.
+        room.run(0.1, |_, _, _| {});
+        room.speakers[0].0.reported += 0.3;
+        let control = room.speakers[0].1.clone();
+        room.run(4.0, |_, time, ms| {
+            let audible = control.locked.load(Ordering::Relaxed);
+            assert!(!audible || ms.abs() < 2.0, "audible {ms} ms out of place at {time} s");
+        });
+        assert!(control.locked.load(Ordering::Relaxed));
     }
 
     #[test]
