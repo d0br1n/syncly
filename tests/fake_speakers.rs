@@ -219,6 +219,7 @@ impl Drop for Room {
 }
 
 fn worst(values: &[f64]) -> f64 {
+    println!("  apart, ms: {values:.1?}");
     assert!(values.len() >= 4, "too few knocks heard to judge: {values:?}");
     values.iter().fold(0.0, |a, b| a.max(*b))
 }
@@ -303,9 +304,11 @@ fn mixed_brands_play_together() {
     println!("with another program's sound:");
     let file = server.dir.join("knocks.wav");
     record_a_knocking_file(&file);
+    // It is tied to an output that is not the default, as happens when one was chosen for it.
+    add_sink("elsewhere", "Elsewhere", 48_000);
     engine.send(Tell::Play(Some(Source::Computer)));
     wait_for("the sound to be taken over", 5.0, || pactl(&["get-default-sink"]).as_deref() == Some("syncly"));
-    let mut player = Command::new("paplay").arg(&file).spawn().unwrap();
+    let mut player = Command::new("paplay").args(["-d", "elsewhere"]).arg(&file).spawn().unwrap();
     std::thread::sleep(Duration::from_secs(4));
     let captured = worst(&room.spread_of_knocks(6.0));
     println!("  up to {captured:.2} ms apart, level {:.2}", engine.view().level);
@@ -334,7 +337,17 @@ fn mixed_brands_play_together() {
     });
     wait_for("the default output to be taken back", 3.0, || pactl(&["get-default-sink"]).as_deref() == Some("syncly"));
 
+    engine.send(Tell::Play(None));
+    wait_for("the output to be given back", 3.0, || pactl(&["get-default-sink"]).as_deref() == Some("laptop"));
+
+    // Someone choosing another output while Syncly plays wants that output, not Syncly.
+    engine.send(Tell::Play(Some(Source::Computer)));
+    wait_for("the sound to be taken over", 5.0, || pactl(&["get-default-sink"]).as_deref() == Some("syncly"));
+    std::thread::sleep(Duration::from_secs(2));
+    pactl(&["set-default-sink", "elsewhere"]).unwrap();
+    wait_for("Syncly to give way", 3.0, || engine.view().source.is_none());
+
     drop(engine);
-    assert_eq!(pactl(&["get-default-sink"]).as_deref(), Some("laptop"), "the output is given back");
+    assert_eq!(pactl(&["get-default-sink"]).as_deref(), Some("elsewhere"), "the choice is respected");
     assert!(!pactl(&["list", "short", "sinks"]).unwrap().contains("syncly"));
 }

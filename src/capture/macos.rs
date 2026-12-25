@@ -24,7 +24,8 @@ use objc2_core_audio_types::{AudioBufferList, AudioStreamBasicDescription, Audio
 use objc2_core_foundation::CFDictionary;
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
 
-use super::{Feed, Link};
+use super::{Feed, Link, State};
+use crate::audio::Device;
 use crate::renderer::Shared;
 
 pub struct Capture {
@@ -43,10 +44,10 @@ impl Capture {
         Ok(Self { _reader: Reader::start(tap.device, feed)?, _tap: tap, output })
     }
 
-    /// Whether to start afresh. A tap does not survive a change of the Mac's own output, which
-    /// happens by itself whenever a Bluetooth speaker connects.
-    pub fn is_stale(&self) -> bool {
-        default_output() != self.output
+    /// To be called regularly. A tap does not survive a change of the Mac's own output, which happens
+    /// by itself whenever a Bluetooth speaker connects.
+    pub fn check(&mut self, _outputs: &[Device], _chosen: &dyn Fn(&str) -> bool) -> State {
+        if default_output() == self.output { State::Fine } else { State::Stale }
     }
 }
 

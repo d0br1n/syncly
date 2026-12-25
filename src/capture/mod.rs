@@ -34,8 +34,22 @@ pub struct Link {
     pub level: Arc<AtomicU32>,
 }
 
-/// Audio further than this from where it belongs means some went missing.
+/// How a running capture is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Fine,
+    /// It has to be started afresh.
+    Stale,
+    /// Someone chose another output for the computer's sound.
+    Unwanted,
+}
+
+/// Sound this far from where it belongs is put right at once,
 const GAP_FRAMES: f64 = 0.1 * RATE;
+/// and a smaller error is if it lasts, because some sound was lost or came twice. Letting the
+/// timeline drift there instead would make every speaker skip for many seconds.
+const OFFSET_FRAMES: f64 = 0.03 * RATE;
+const OFFSET_SECONDS: f64 = 0.2;
 
 /// Puts captured blocks onto the timeline.
 pub struct Feed {
@@ -45,6 +59,9 @@ pub struct Feed {
     ratio: f64,
     clock: BlockClock,
     started: bool,
+    /// Skipping old sound that arrives in one go, at the start or after an interruption.
+    catching_up: bool,
+    off_since: Option<f64>,
 }
 
 impl Feed {
@@ -56,6 +73,8 @@ impl Feed {
             ratio: RATE / rate,
             clock: BlockClock::new(),
             started: false,
+            catching_up: true,
+            off_since: None,
         }
     }
 
@@ -72,12 +91,23 @@ impl Feed {
             ring.restart_at((due - length) as i64);
         }
         let missing = due - (ring.end() as f64 + length);
-        if missing > GAP_FRAMES {
-            ring.push_silence(missing as i64);
-            self.clock = BlockClock::new();
-        } else if missing < -GAP_FRAMES {
-            // A backlog delivered in one go after a stall. It is too late to play it.
+        if self.catching_up && missing < -length / 2.0 {
+            // Its place has been taken: the backlog is not over yet.
             return;
+        }
+        self.catching_up = false;
+        if missing.abs() < OFFSET_FRAMES {
+            self.off_since = None;
+        }
+        let lasting = time - *self.off_since.get_or_insert(time) > OFFSET_SECONDS;
+        if missing.abs() > GAP_FRAMES || (missing.abs() > OFFSET_FRAMES && lasting) {
+            self.clock = BlockClock::new();
+            self.off_since = None;
+            self.catching_up = true;
+            if missing < 0.0 {
+                return;
+            }
+            ring.push_silence(missing as i64);
         }
 
         let mut peak = 0.0f32;
@@ -139,17 +169,45 @@ mod tests {
         assert_eq!(shared.ring.get(239_000), [0.5, 0.5], "the sound after it");
     }
 
+    /// How far the end of the recorded sound is from where it belongs, in ms.
+    fn off(shared: &Shared, time: f64) -> f64 {
+        (shared.ring.end() as f64 - shared.clock.get().frame_at(time)) / 48.0
+    }
+
     #[test]
     fn a_backlog_after_a_stall_is_dropped() {
+        for stall in [0.12, 0.2, 0.5, 1.0] {
+            let (shared, mut feed) = feed(48_000.0);
+            let block = [0.5f32; 960];
+            for i in 1..=200 {
+                feed.block_at(i as f64 * 0.01, &block, 2);
+            }
+            // Nothing for a while, then all of it at once, then on time again.
+            let resumed = 2.0 + stall;
+            for _ in 0..(stall * 100.0) as usize {
+                feed.block_at(resumed, &block, 2);
+            }
+            for i in 1..=5 {
+                let time = resumed + i as f64 * 0.01;
+                feed.block_at(time, &block, 2);
+                assert!(off(&shared, time).abs() < 11.0, "{stall} s stall: {} ms off", off(&shared, time));
+            }
+            // The timeline itself has not been pulled along.
+            let drift = shared.clock.get().frame_at(resumed) - resumed * RATE;
+            assert!(drift.abs() < 0.002 * RATE, "{stall} s stall moved the timeline by {drift} frames");
+        }
+    }
+
+    #[test]
+    fn a_little_lost_sound_is_made_up_for_quickly() {
         let (shared, mut feed) = feed(48_000.0);
         let block = [0.5f32; 960];
-        for i in 1..=100 {
+        for i in (1..=200).chain(207..=260) {
             feed.block_at(i as f64 * 0.01, &block, 2);
         }
-        for _ in 0..200 {
-            feed.block_at(1.0, &block, 2);
-        }
-        assert!(shared.ring.end() < 48_000 + GAP_FRAMES as i64 + 500);
+        assert!(off(&shared, 2.6).abs() < 11.0, "{} ms off", off(&shared, 2.6));
+        let drift = shared.clock.get().frame_at(2.6) - 2.6 * RATE;
+        assert!(drift.abs() < 0.004 * RATE, "moved the timeline by {drift} frames");
     }
 
     #[test]

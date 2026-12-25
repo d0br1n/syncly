@@ -2,8 +2,9 @@
 //! chirps in a microphone recording.
 //!
 //! Only the differences between speakers matter, so nothing here depends on the microphone's own
-//! latency. Speakers take turns over several rounds; that separates a speaker's lag from the slow
-//! drift between the microphone's clock and ours.
+//! latency. Speakers take turns over several rounds and are only ever compared within a round: if the
+//! computer stutters or the microphone loses some samples, everything after that shifts, but it
+//! shifts for all speakers alike.
 
 use std::f64::consts::TAU;
 
@@ -19,7 +20,9 @@ const CHIRP_SECONDS: f64 = 0.15;
 const CHIRP_LEVEL: f64 = 0.5;
 /// Long enough for the slowest speaker's chirp to die away before the next one plays.
 const SLOT_SECONDS: f64 = 1.3;
-const ROUNDS: usize = 4;
+const ROUNDS: usize = 5;
+/// Rounds that have to agree with each other.
+const AGREEING: usize = ROUNDS / 2 + 1;
 /// Many speakers sleep during silence and swallow the first moments after it.
 const WAKE_SECONDS: f64 = 2.0;
 const WAKE_GAP_SECONDS: f64 = 0.8;
@@ -33,8 +36,8 @@ const MIN_PEAK_TO_NOISE: f64 = 10.0;
 /// it is at least this strong and within the time a room reflection takes.
 const DIRECT_RATIO: f64 = 0.35;
 const REFLECTION_SECONDS: f64 = 0.02;
-/// Rounds that disagree by more than this are discarded.
-const OUTLIER_MS: f64 = 2.0;
+/// Rounds agree when no speaker's place among the others differs by more than this.
+const TOLERANCE_MS: f64 = 2.0;
 
 /// What to play during a measurement, on every speaker.
 pub struct Plan {
@@ -154,59 +157,73 @@ pub fn delays(lags: &[Lag]) -> Option<Vec<f64>> {
 pub fn measure(plan: &Plan, line: Line, headroom: f64, rec: &Recording) -> Vec<Lag> {
     let speakers = plan.order.len();
     let finder = Finder::new(rec.rate);
-    // Per speaker: (when the chirp was due, how late it arrived), in seconds.
-    let mut arrivals = vec![Vec::new(); speakers];
+    // For each round and speaker, how late its chirp arrived, in ms.
+    let mut rounds = vec![vec![None; speakers]; ROUNDS];
     for turn in 0..ROUNDS * speakers {
         let frame = plan.first_slot() + Plan::slot_frames() * turn as i64;
         let due = line.time_of(frame as f64 + headroom) - rec.start;
-        if let Some(lag) = finder.find(&rec.samples, due, turn) {
-            arrivals[turn % speakers].push((due, lag));
+        rounds[turn / speakers][turn % speakers] = finder.find(&rec.samples, due, turn).map(|lag| lag * 1000.0);
+    }
+
+    // The microphone's clock runs a little fast or slow, which would make later turns in a round look
+    // later. The middle value is safe from the odd jump.
+    let mut steps: Vec<f64> = rounds
+        .windows(2)
+        .flat_map(|pair| pair[0].iter().zip(&pair[1]).filter_map(|(a, b)| Some((*b)? - (*a)?)))
+        .map(|step| step / speakers as f64)
+        .collect();
+    steps.sort_by(f64::total_cmp);
+    // No two sound cards differ by more than a few hundred parts per million.
+    let limit = SLOT_SECONDS * 1000.0 * 5e-4;
+    let drift = steps.get(steps.len() / 2).map_or(0.0, |s| s.clamp(-limit, limit));
+    for round in &mut rounds {
+        for (turn, lag) in round.iter_mut().enumerate() {
+            *lag = lag.map(|ms| ms - drift * turn as f64);
         }
     }
 
-    // Fit one lag per speaker plus one drift for all, dropping the worst round until all agree.
-    let heard: Vec<bool> = arrivals.iter().map(|a| a.len() * 2 >= ROUNDS).collect();
-    let mut kept = arrivals.clone();
-    let (lags, spreads) = loop {
-        let mean = |a: &[(f64, f64)], f: fn(&(f64, f64)) -> f64| a.iter().map(f).sum::<f64>() / a.len().max(1) as f64;
-        let centers: Vec<_> = kept.iter().map(|a| (mean(a, |p| p.0), mean(a, |p| p.1))).collect();
-        let (mut num, mut den) = (0.0, 0.0);
-        for (a, c) in kept.iter().zip(&centers) {
-            for p in a {
-                num += (p.0 - c.0) * (p.1 - c.1);
-                den += (p.0 - c.0).powi(2);
-            }
-        }
-        // No two sound cards differ by more than a few hundred parts per million.
-        let drift = if den > 0.0 { (num / den).clamp(-5e-4, 5e-4) } else { 0.0 };
-        let lags: Vec<f64> = centers.iter().map(|c| c.1 - drift * c.0).collect();
-        let residual = |s: usize, p: &(f64, f64)| (p.1 - drift * p.0 - lags[s]).abs() * 1000.0;
-
-        let worst = (0..speakers)
-            .flat_map(|s| kept[s].iter().enumerate().map(move |(i, p)| (s, i, p)))
-            .map(|(s, i, p)| (residual(s, p), s, i))
-            .max_by(|a, b| a.0.total_cmp(&b.0));
-        match worst {
-            Some((ms, s, i)) if ms > OUTLIER_MS => {
-                kept[s].remove(i);
-            }
-            _ => {
-                let spreads: Vec<f64> =
-                    (0..speakers).map(|s| kept[s].iter().map(|p| residual(s, p)).fold(0.0, f64::max)).collect();
-                break (lags, spreads);
-            }
-        }
-    };
-
-    let steady = |s: usize| heard[s] && kept[s].len() * 2 >= ROUNDS;
-    let fastest = (0..speakers).filter(|&s| steady(s)).map(|s| lags[s]).fold(f64::INFINITY, f64::min);
+    let heard = |s: usize| rounds.iter().filter(|r| r[s].is_some()).count() >= AGREEING;
+    let all_heard: Vec<usize> = (0..speakers).filter(|s| heard(*s)).collect();
+    // Two that agree with each other are both steady. One that agrees with nobody is not.
+    let steady: Vec<usize> = all_heard
+        .iter()
+        .copied()
+        .filter(|a| all_heard.len() == 1 || all_heard.iter().any(|b| a != b && agree(&rounds, &[*a, *b]).is_some()))
+        .collect();
+    let result = agree(&rounds, &steady);
     (0..speakers)
-        .map(|s| match (heard[s], steady(s)) {
-            (false, _) => Lag::NotHeard,
-            (true, false) => Lag::Unsteady,
-            (true, true) => Lag::Measured { ms: (lags[s] - fastest) * 1000.0, spread_ms: spreads[s] },
+        .map(|s| match (heard(s), &result, steady.iter().position(|m| *m == s)) {
+            (false, ..) => Lag::NotHeard,
+            (true, Some((late, spread)), Some(i)) => {
+                let fastest = late.iter().copied().fold(f64::INFINITY, f64::min);
+                Lag::Measured { ms: late[i] - fastest, spread_ms: spread[i] }
+            }
+            _ => Lag::Unsteady,
         })
         .collect()
+}
+
+/// How late each member is compared with the others, and by how much the rounds differ about it.
+/// `None` unless most rounds tell the same story, the last one included: a lag that changed on the
+/// way is no longer the lag they have.
+fn agree(rounds: &[Vec<Option<f64>>], members: &[usize]) -> Option<(Vec<f64>, Vec<f64>)> {
+    let relative = |round: &Vec<Option<f64>>| {
+        let late: Option<Vec<f64>> = members.iter().map(|m| round[*m]).collect();
+        let late = late?;
+        let mean = late.iter().sum::<f64>() / late.len().max(1) as f64;
+        Some(late.iter().map(|ms| ms - mean).collect::<Vec<f64>>())
+    };
+    let last = relative(rounds.last()?)?;
+    let same = |r: &Vec<f64>| r.iter().zip(&last).all(|(a, b)| (a - b).abs() <= TOLERANCE_MS);
+    let agreeing: Vec<Vec<f64>> = rounds.iter().filter_map(relative).filter(same).collect();
+    if agreeing.len() < AGREEING {
+        return None;
+    }
+    let mean = |i: usize| agreeing.iter().map(|r| r[i]).sum::<f64>() / agreeing.len() as f64;
+    let late: Vec<f64> = (0..members.len()).map(mean).collect();
+    let spread = (0..members.len()).map(|i| agreeing.iter().map(|r| (r[i] - late[i]).abs()).fold(0.0, f64::max));
+    let spread = spread.collect();
+    Some((late, spread))
 }
 
 /// Matched filter for the chirps.
@@ -263,6 +280,8 @@ impl Finder {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::sim::{Room, Speaker};
 
@@ -290,15 +309,28 @@ mod tests {
         ]
     }
 
-    fn calibrate(room: &mut Room, noise: f64) -> Vec<Lag> {
+    /// Plays the chirps and returns what the microphone recorded, with what is needed to measure it.
+    fn listen(room: &mut Room, noise: f64) -> (Arc<Plan>, f64, Recording) {
         room.run(8.0, |_, _, _| {});
         let plan = room.play_plan(8.5);
         let headroom = room.shared.headroom.load(std::sync::atomic::Ordering::Relaxed) as f64;
         let end = plan.end() as f64 / RATE + 1.0;
         room.run(end, |_, _, _| {});
-        let rec = room.record(8.1, end - 0.4, 45.0, noise);
+        let rec = room.record(RECORDING_START, end - 0.4, 45.0, noise);
         *room.shared.plan.lock().unwrap() = None;
+        (plan, headroom, rec)
+    }
+
+    fn calibrate(room: &mut Room, noise: f64) -> Vec<Lag> {
+        let (plan, headroom, rec) = listen(room, noise);
         measure(&plan, room.shared.clock.get(), headroom, &rec)
+    }
+
+    const RECORDING_START: f64 = 8.1;
+
+    /// Where in the recording this moment is.
+    fn sample_at(seconds: f64) -> usize {
+        ((seconds - RECORDING_START) * 48_000.0) as usize
     }
 
     #[test]
@@ -337,6 +369,48 @@ mod tests {
             recording.add([0.0; 100], 6.0 + i as f64 * 0.1 + if i % 3 == 0 { 0.0 } else { 0.02 });
         }
         assert!((recording.start - 5.0).abs() < 1e-9, "{}", recording.start);
+    }
+
+    // In the next two tests chirps start 11.3 s in, a round takes 3.9 s, and the fifth and last one
+    // starts at 26.9 s.
+
+    #[test]
+    fn a_stutter_while_measuring_does_not_shift_one_speaker_against_another() {
+        let mut room = Room::new(mixed_brands(), 9);
+        let (plan, headroom, rec) = listen(&mut room, 0.01);
+        for at in [12.0, 14.0, 16.5, 19.0, 21.0, 22.5, 25.5, 28.0] {
+            let mut samples = rec.samples.clone();
+            samples.drain(sample_at(at)..sample_at(at + 0.25));
+            let lost = Recording { samples, ..rec };
+            let lags = measure(&plan, room.shared.clock.get(), headroom, &lost);
+            let measured = delays(&lags);
+            // In the last round it has to be measured again. Being wrong is never an option.
+            assert!(measured.is_some() || at > 26.9, "250 ms lost at {at} s: {lags:?}");
+            for (delay, truth) in measured.iter().flatten().zip([288.5, 113.5, 0.0]) {
+                assert!((delay - truth).abs() < 1.5, "250 ms lost at {at} s: {lags:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_speaker_whose_lag_changes_meanwhile_is_never_measured_wrong() {
+        let mut room = Room::new(mixed_brands(), 10);
+        let (plan, headroom, before) = listen(&mut room, 0.01);
+        // From some moment on, the second speaker is 40 ms later.
+        room.speakers[1].0.hidden += 0.04;
+        let end = RECORDING_START + before.samples.len() as f64 / 48_000.0;
+        let after = room.record(RECORDING_START, end, 45.0, 0.01);
+        for at in [14.0, 17.0, 21.0, 25.0, 28.0] {
+            let cut = sample_at(at);
+            let samples = [&before.samples[..cut], &after.samples[cut..]].concat();
+            let changed = Recording { samples, ..before };
+            let lags = measure(&plan, room.shared.clock.get(), headroom, &changed);
+            match lags[1] {
+                // Early changes leave enough rounds to measure the new lag.
+                Lag::Measured { ms, .. } => assert!((ms - 215.0).abs() < 1.5, "changed at {at} s: {lags:?}"),
+                _ => assert_eq!(lags[1], Lag::Unsteady, "changed at {at} s: {lags:?}"),
+            }
+        }
     }
 
     #[test]

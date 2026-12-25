@@ -10,14 +10,16 @@ use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
+use futures::FutureExt;
 use futures::executor::block_on;
 use pulseaudio::protocol::stream::{BufferAttr, StreamFlags};
 use pulseaudio::protocol::{
-    ChannelMap, PlaybackLatency, PlaybackStreamParams, RecordStreamParams, SampleFormat, SampleSpec, SinkInfo,
-    SourceInfo,
+    ChannelMap, ChannelVolume, PlaybackLatency, PlaybackStreamParams, Prop, Props, RecordStreamParams, SampleFormat,
+    SampleSpec,
 };
 use pulseaudio::{AsPlaybackSource, Client};
 
+use super::pactl::{self, Entry};
 use super::{Device, Receive, Render, in_order};
 use crate::capture::VIRTUAL_SINK;
 use crate::clock::now;
@@ -29,47 +31,72 @@ const BLOCK_SECONDS: f64 = 0.02;
 const TIMING_INTERVAL: Duration = Duration::from_millis(100);
 const FRAME_BYTES: usize = 8;
 
-pub struct System(Client);
+/// Marks Syncly's own streams, so they are not mistaken for something to capture.
+const OWN_STREAM: &str = "syncly.speaker";
+
+pub struct System;
 
 impl System {
     pub fn connect() -> Result<Self> {
-        let client = Client::from_env(c"Syncly").context("No PulseAudio or PipeWire sound server is running")?;
-        Ok(Self(client))
+        pactl::run(&["info"])?;
+        Ok(Self)
     }
 
     pub fn speakers(&self) -> Result<Vec<Device>> {
-        let sinks = block_on(self.0.list_sinks()).context("Could not list the speakers")?;
-        let sinks = sinks.into_iter().map(|s| device(&s.name, s.description.as_ref()));
-        Ok(in_order(sinks.filter(|d| d.id != VIRTUAL_SINK).collect(), |d| d.bluetooth))
+        let sinks = pactl::list("sinks").context("Could not list the speakers")?;
+        let sinks = sinks.iter().map(device).filter(|d| d.id != VIRTUAL_SINK);
+        Ok(in_order(sinks.collect(), |d| d.bluetooth))
     }
 
     /// A Bluetooth speaker's own microphone is left out: opening it switches the speaker to
     /// telephone quality.
     pub fn microphones(&self) -> Result<Vec<Device>> {
-        let sources = block_on(self.0.list_sources()).context("Could not list the microphones")?;
-        let microphones = sources.into_iter().filter(|s| s.monitor_of_sink_index.is_none());
-        let microphones = microphones.map(|s| device(&s.name, s.description.as_ref())).filter(|d| !d.bluetooth);
-        Ok(in_order(microphones.collect(), |d| d.id.starts_with("alsa_input.pci")))
+        let sources = pactl::list("sources").context("Could not list the microphones")?;
+        let microphones = sources.iter().filter(|s| s.get("Monitor of Sink") == "n/a").map(device);
+        Ok(in_order(microphones.filter(|d| !d.bluetooth).collect(), |d| d.id.starts_with("alsa_input.pci")))
     }
 
     pub fn default_microphone(&self) -> Option<String> {
-        let name = block_on(self.0.server_info()).ok()?.default_source_name?;
-        Some(name.to_string_lossy().into_owned())
-    }
-
-    fn speaker(&self, id: &str) -> Result<SinkInfo> {
-        block_on(self.0.sink_info_by_name(CString::new(id)?)).context("The speaker has gone away")
-    }
-
-    fn microphone(&self, id: &str) -> Result<SourceInfo> {
-        block_on(self.0.source_info_by_name(CString::new(id)?)).context("The microphone has gone away")
+        pactl::run(&["get-default-source"]).ok()
     }
 }
 
-fn device(name: &CString, description: Option<&CString>) -> Device {
-    let id = name.to_string_lossy().into_owned();
-    let name = description.unwrap_or(name).to_string_lossy().into_owned();
+fn device(entry: &Entry) -> Device {
+    let id = entry.get("Name").to_owned();
+    let name = Some(entry.get("Description")).filter(|d| !d.is_empty()).unwrap_or(&id).to_owned();
     Device { bluetooth: id.starts_with("bluez_"), id, name }
+}
+
+fn rate_and_channels(what: &str, id: &str) -> Result<(u32, u8)> {
+    let devices = pactl::list(what)?;
+    let device = devices.iter().find(|d| d.get("Name") == id).context("It has gone away")?;
+    device.rate_and_channels().context("Its format could not be read")
+}
+
+/// Streams of other programs that do not play on the output with this index. Syncly has to fetch
+/// them, because programs can be tied to an output and then ignore the default.
+pub fn streams_elsewhere(sink: &str) -> Result<Vec<String>> {
+    let streams = pactl::list("sink-inputs")?;
+    let others = streams.iter().filter(|s| s.get("Sink") != sink && s.get(OWN_STREAM).is_empty());
+    Ok(others.map(|s| s.index.clone()).collect())
+}
+
+/// A connection to the sound server.
+struct Connection(Client);
+
+impl Connection {
+    fn open() -> Result<Self> {
+        let client = Client::from_env(c"Syncly").context("No PulseAudio or PipeWire sound server is running")?;
+        Ok(Self(client))
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        // The library's thread sleeps until something happens and only then sees that it is no longer
+        // needed. Without this nudge connections pile up until the server refuses new ones.
+        let _ = self.0.server_info().now_or_never();
+    }
 }
 
 /// Runs until dropped.
@@ -109,9 +136,8 @@ impl Drop for Stream {
 
 /// Play on a speaker. `start` gets the sample rate and returns what fills the blocks.
 pub fn play(id: &str, start: impl FnOnce(f64) -> Render, failed: Arc<AtomicBool>) -> Result<Stream> {
-    let system = System::connect()?;
-    let speaker = system.speaker(id)?;
-    let rate = speaker.sample_spec.sample_rate;
+    let (rate, _) = rate_and_channels("sinks", id).context("The speaker could not be opened")?;
+    let connection = Connection::open()?;
     let mut render = start(rate as f64);
 
     // When byte `.0` of the stream is heard, according to the server.
@@ -142,7 +168,7 @@ pub fn play(id: &str, start: impl FnOnce(f64) -> Render, failed: Arc<AtomicBool>
     let params = PlaybackStreamParams {
         sample_spec: spec(rate, 2),
         channel_map: ChannelMap::stereo(),
-        sink_index: Some(speaker.index),
+        sink_name: Some(CString::new(id)?),
         buffer_attr: BufferAttr {
             max_length: u32::MAX,
             target_length: bytes(BUFFER_SECONDS, rate, 2),
@@ -151,18 +177,27 @@ pub fn play(id: &str, start: impl FnOnce(f64) -> Render, failed: Arc<AtomicBool>
             minimum_request_length: bytes(BLOCK_SECONDS, rate, 2),
             ..BufferAttr::default()
         },
-        flags: flags(),
+        // The server remembers the volume of programs and would give one speaker's to the next.
+        cvolume: Some(ChannelVolume::norm(2)),
+        props: own_stream(id),
+        flags: StreamFlags { start_muted: Some(false), ..flags() },
         ..PlaybackStreamParams::default()
     };
-    let stream = block_on(system.0.create_playback_stream(params, fill.as_playback_source()))
+    let stream = block_on(connection.0.create_playback_stream(params, fill.as_playback_source()))
         .context("The speaker could not be opened")?;
     block_on(stream.uncork())?;
+    let name = id.to_owned();
     Ok(Stream::watch(failed, move || {
         // The connection lives as long as its stream.
-        let _ = &system;
+        let _ = &connection;
         let timing = block_on(stream.timing_info())?;
         if timing.playing {
-            *anchor.lock().unwrap() = Some((timing.write_offset, heard_at(&timing, byte_rate)));
+            let new = (timing.write_offset, heard_at(&timing, byte_rate));
+            let old = anchor.lock().unwrap().replace(new);
+            let moved = old.map_or(0.0, |old| new.1 - old.1 - (new.0 - old.0) as f64 / byte_rate);
+            if moved.abs() > 0.005 {
+                log::info!("{name}: sound is now heard {:.1} ms later than expected", moved * 1000.0);
+            }
         }
         Ok(())
     }))
@@ -180,10 +215,9 @@ fn heard_at(timing: &PlaybackLatency, byte_rate: f64) -> f64 {
 /// Record from a microphone, or from the `.monitor` of an output. `start` gets the sample rate and
 /// returns what receives the blocks.
 pub fn record(id: &str, start: impl FnOnce(f64) -> Receive, failed: Arc<AtomicBool>) -> Result<Stream> {
-    let system = System::connect()?;
-    let microphone = system.microphone(id)?;
-    let rate = microphone.sample_spec.sample_rate;
-    let channels = microphone.sample_spec.channels.clamp(1, 2);
+    let (rate, channels) = rate_and_channels("sources", id).context("The microphone could not be opened")?;
+    let channels = channels.clamp(1, 2);
+    let connection = Connection::open()?;
     let mut receive = start(rate as f64);
     let mut rest: Vec<u8> = Vec::new();
     let mut block = Vec::new();
@@ -199,7 +233,7 @@ pub fn record(id: &str, start: impl FnOnce(f64) -> Receive, failed: Arc<AtomicBo
     let params = RecordStreamParams {
         sample_spec: spec(rate, channels),
         channel_map: if channels == 1 { ChannelMap::mono() } else { ChannelMap::stereo() },
-        source_index: Some(microphone.index),
+        source_name: Some(CString::new(id)?),
         buffer_attr: BufferAttr {
             max_length: u32::MAX,
             fragment_size: bytes(BLOCK_SECONDS, rate, channels),
@@ -208,11 +242,11 @@ pub fn record(id: &str, start: impl FnOnce(f64) -> Receive, failed: Arc<AtomicBo
         flags: flags(),
         ..RecordStreamParams::default()
     };
-    let stream =
-        block_on(system.0.create_record_stream(params, Sink(take))).context("The microphone could not be opened")?;
+    let stream = block_on(connection.0.create_record_stream(params, Sink(take)))
+        .context("The microphone could not be opened")?;
     block_on(stream.uncork())?;
     Ok(Stream::watch(failed, move || {
-        let _ = &system;
+        let _ = &connection;
         block_on(stream.timing_info())?;
         Ok(())
     }))
@@ -224,6 +258,20 @@ impl<F: FnMut(&[u8]) + Send + 'static> pulseaudio::RecordSink for Sink<F> {
     fn write(&mut self, data: &[u8]) {
         (self.0)(data);
     }
+}
+
+/// Labels a stream for `streams_elsewhere` and for the system's own mixer.
+fn own_stream(id: &str) -> Props {
+    let mut props = Props::new();
+    let text = |s: String| CString::new(s).unwrap_or_default();
+    props.set(Prop::MediaName, text(format!("Syncly on {id}")));
+    let mut set = |key: &str, value: &str| {
+        props.set_bytes(text(key.to_owned()), text(value.to_owned()).as_bytes_with_nul());
+    };
+    set(OWN_STREAM, id);
+    set("module-stream-restore.id", &format!("syncly-{id}"));
+    set("state.restore-props", "false");
+    props
 }
 
 fn spec(sample_rate: u32, channels: u8) -> SampleSpec {

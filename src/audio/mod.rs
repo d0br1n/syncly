@@ -10,6 +10,11 @@ mod platform;
 #[path = "macos.rs"]
 mod platform;
 
+#[cfg(target_os = "linux")]
+pub mod pactl;
+
+#[cfg(target_os = "linux")]
+pub use platform::streams_elsewhere;
 pub use platform::{Stream, System, play, record};
 
 #[derive(Clone, Debug, PartialEq, Eq)]

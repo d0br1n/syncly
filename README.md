@@ -7,6 +7,8 @@ Every Bluetooth speaker plays a little late, by a different amount: often 100 to
 side by side therefore echo. Syncly plays a chirp on each speaker, listens with the computer's
 microphone to find out how late each one is, and holds the faster ones back to match.
 
+<img src="docs/window.png" width="420" alt="The Syncly window with two speakers lined up and playing">
+
 ## Install
 
 **Linux Mint, Ubuntu, Debian**: download `syncly_…_amd64.deb` and open it, or:
@@ -47,6 +49,8 @@ Closing the window gives the computer its normal sound back.
 - **Video will be out of step,** because everything waits for the slowest speaker. Syncly is for music.
 - **Do not use a Bluetooth speaker's own microphone** in another app meanwhile. It switches the
   speaker to telephone quality. Syncly never offers those microphones.
+- **While Syncly plays, all sound goes to the speakers.** Pick another output in the system's sound menu,
+  or press Stop, to get it back.
 - If Syncly is killed and the computer stays silent, open it again. It restores the sound output when it
   starts.
 

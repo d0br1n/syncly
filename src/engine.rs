@@ -28,6 +28,8 @@ const MARGIN_SECONDS: f64 = 0.06;
 const MAX_HEADROOM_SECONDS: f64 = 2.0;
 /// Capture is idle, not late, once it falls this far behind.
 const IDLE_SECONDS: f64 = 0.3;
+/// Running dry twice within this time is a pattern.
+const STARVING_SECONDS: f64 = 5.0;
 const LOCK_TIMEOUT_SECONDS: f64 = 10.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,7 +203,9 @@ struct Worker {
     next_index: usize,
     wanted: Option<Source>,
     playing: Option<Playing>,
-    playing_since: f64,
+    /// Since when sound has been arriving without interruption.
+    flowing_since: f64,
+    starved_at: f64,
     retry_playing_at: f64,
     measuring: Option<Measuring>,
     notice: Option<Notice>,
@@ -226,7 +230,8 @@ impl Worker {
             next_index: 0,
             wanted: None,
             playing: None,
-            playing_since: 0.0,
+            flowing_since: 0.0,
+            starved_at: f64::NEG_INFINITY,
             retry_playing_at: 0.0,
             measuring: None,
             notice: None,
@@ -250,11 +255,7 @@ impl Worker {
                     }
                 }
                 self.save();
-                let capturing = matches!(&self.playing, Some(Playing::Computer(c)) if c.is_stale());
-                if capturing && self.measuring.is_none() {
-                    log::info!("the computer's own output changed, starting capture afresh");
-                    self.stop_playing();
-                }
+                self.check_capture();
                 self.next_scan = now() + SCAN_SECONDS;
             }
             self.update_speakers();
@@ -388,11 +389,11 @@ impl Worker {
         };
         self.shared.clock.free_run(self.measuring.is_some());
         self.shared.ring.restart_at(self.source_frame() as i64);
-        if self.measuring.is_none() {
-            // Every speaker jumps when this changes, which would spoil a measurement.
+        if self.measuring.as_ref().is_none_or(|m| m.plan.is_none()) {
+            // Every speaker jumps when this changes, which would spoil the chirps.
             self.shared.headroom.store((self.needed_headroom() * RATE) as i64, Ordering::Relaxed);
         }
-        self.playing_since = now();
+        self.flowing_since = now();
         self.playing = match source {
             Source::Beat => Some(Playing::Beat(Beat::start(self.shared.clone()))),
             Source::Computer => {
@@ -406,13 +407,32 @@ impl Worker {
         };
     }
 
+    fn check_capture(&mut self) {
+        let Some(Playing::Computer(capture)) = &mut self.playing else { return };
+        let chosen = |id: &str| self.config.speakers.get(id).is_some_and(|s| s.enabled);
+        match capture.check(&self.found, &chosen) {
+            // Starting over now would disturb the measurement. It will still be stale afterwards.
+            capture::State::Stale if self.measuring.is_none() => {
+                log::info!("the computer's own output changed, starting capture afresh");
+                self.stop_playing();
+            }
+            capture::State::Unwanted => {
+                self.wanted = None;
+                self.stop_playing();
+                let text = "Stopped, because another output was chosen for this computer's sound".to_owned();
+                self.notice = Some(Notice { text, problem: false, about: About::Other });
+            }
+            _ => {}
+        }
+    }
+
     /// Follow up on a capture that was starting.
     fn update_starting(&mut self) {
         let Some(Playing::Starting(starting)) = &self.playing else { return };
         match starting.try_recv() {
             Ok(Ok(capture)) => {
                 self.playing = Some(Playing::Computer(capture));
-                self.playing_since = now();
+                self.flowing_since = now();
             }
             Ok(Err(e)) => {
                 self.playing = None;
@@ -453,20 +473,28 @@ impl Worker {
         (slowest + MARGIN_SECONDS).clamp(0.1, MAX_HEADROOM_SECONDS)
     }
 
-    /// Sound can only be played once it has been captured. Outputs that ask for it earlier than it
-    /// arrives push everything back by what was missing.
+    /// Sound can only be played once it has been captured. Outputs that keep asking for it earlier
+    /// than it arrives push everything back by what was missing. A single hiccup or a pause does not
+    /// count, because the delay this adds stays until the source is started again.
     fn update_headroom(&mut self) {
         let starved = self.open.values().map(|o| o.control.starved.swap(0, Ordering::Relaxed)).max().unwrap_or(0);
-        let lateness = self.source_frame() - self.shared.ring.end() as f64;
+        let starved = starved as f64 / RATE;
+        let lateness = (self.source_frame() - self.shared.ring.end() as f64) / RATE;
         let playing = matches!(self.playing, Some(Playing::Computer(_) | Playing::Beat(_)));
-        let flowing = playing && lateness < IDLE_SECONDS * RATE && now() - self.playing_since > 1.0;
-        if !flowing || self.measuring.is_some() {
+        if !playing || lateness > IDLE_SECONDS || starved > IDLE_SECONDS || self.measuring.is_some() {
+            self.flowing_since = now();
+            return;
+        }
+        if now() - self.flowing_since < 1.0 {
             return;
         }
         let current = self.shared.headroom.load(Ordering::Relaxed) as f64 / RATE;
         let mut wanted = current.max(self.needed_headroom());
-        if starved > 0 {
-            wanted = wanted.max(current + starved as f64 / RATE + 0.01);
+        if starved > 0.0 {
+            if (0.2..STARVING_SECONDS).contains(&(now() - self.starved_at)) {
+                wanted = wanted.max(current + starved + 0.01);
+            }
+            self.starved_at = now();
         }
         let wanted = wanted.min(MAX_HEADROOM_SECONDS);
         if wanted > current + 0.001 {

@@ -91,8 +91,8 @@ fn two_outputs_play_together() {
     assert!(high - low < 2.0, "wandered by {} ms", high - low);
 }
 
-/// Whether macOS lets a test capture sound depends on its privacy settings, so this reports what
-/// happened and only insists that starting works.
+/// The terminal needs permission: System Settings, Privacy & Security, Screen & System Audio
+/// Recording.
 #[test]
 #[ignore = "needs a sound output; see the top of this file"]
 fn other_apps_are_captured() {
@@ -113,8 +113,6 @@ fn other_apps_are_captured() {
     let _ = player.wait();
     let flowed = shared.ring.end() as f64 / 48_000.0;
     println!("captured {flowed:.1} s of sound, loudest sample {peak:.3}, failed: {:?}", link.failed);
-    if peak == 0.0 {
-        println!("::warning::Capturing other apps gave silence here. Check it on a Mac where permission can be given");
-    }
+    assert!(peak > 0.01, "only silence arrived. Is this terminal allowed to record system audio?");
     drop(capture);
 }
