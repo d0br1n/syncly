@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+#[cfg(target_os = "linux")]
 use crate::audio;
 use crate::clock::{BlockClock, now};
 use crate::renderer::Shared;
@@ -19,8 +20,6 @@ mod platform;
 
 /// Dropping it gives the computer its sound back.
 pub use platform::Capture;
-#[cfg(target_os = "macos")]
-pub use platform::DEVICE_ID;
 #[cfg(target_os = "linux")]
 pub use platform::VIRTUAL_SINK;
 /// Undoes what a crashed run may have left behind.
@@ -102,6 +101,7 @@ impl Feed {
 }
 
 /// Reads an input device into the feed.
+#[cfg(target_os = "linux")]
 fn feed_from(id: &str, shared: Arc<Shared>, link: Link) -> anyhow::Result<audio::Stream> {
     let failed = link.failed.clone();
     let start = move |rate| {

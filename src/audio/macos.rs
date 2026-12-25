@@ -29,8 +29,7 @@ impl System {
     /// telephone quality.
     pub fn microphones(&self) -> Result<Vec<Device>> {
         let inputs = self.0.input_devices().context("Could not list the microphones")?;
-        let ours = |d: &Device| d.id.starts_with(crate::capture::DEVICE_ID);
-        Ok(in_order(inputs.filter_map(|d| describe(&d)).filter(|d| !d.bluetooth && !ours(d)).collect()))
+        Ok(in_order(inputs.filter_map(|d| describe(&d)).filter(|d| !d.bluetooth).collect()))
     }
 
     pub fn default_microphone(&self) -> Option<String> {
@@ -86,7 +85,7 @@ pub fn play(id: &str, start: impl FnOnce(f64) -> Render, failed: Arc<AtomicBool>
                 block.clear();
                 block.resize(out.len() / channels * 2, 0.0f32);
                 render(&mut block, now() + latency);
-                for (out, stereo) in out.chunks_exact_mut(channels).zip(block.chunks_exact(2)) {
+                for (out, stereo) in out.chunks_exact_mut(channels).zip(block.as_chunks::<2>().0) {
                     out.fill(0.0);
                     match out {
                         [mono] => *mono = (stereo[0] + stereo[1]) * 0.5,
