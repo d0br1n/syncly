@@ -21,6 +21,15 @@ jobs:
       - run: brew install blackhole-2ch blackhole-16ch && sudo killall coreaudiod && sleep 5
       - run: cargo test --test mac_audio -- --ignored --nocapture --test-threads 1
       - run: packaging/macos/build-app.sh
+      - name: The app opens and quits
+        run: |
+          plutil -lint dist/Syncly.app/Contents/Info.plist
+          lipo -info dist/Syncly.app/Contents/MacOS/syncly
+          codesign -dv dist/Syncly.app
+          open dist/Syncly.app && sleep 6
+          pgrep -x syncly
+          pkill -TERM -x syncly && sleep 3
+          ! pgrep -x syncly
       - uses: actions/upload-artifact@v4
         with:
           name: syncly-macos
