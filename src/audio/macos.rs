@@ -1,17 +1,30 @@
 //! Core Audio, through cpal.
 
+use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, SampleFormat};
+use objc2::rc::Retained;
+use objc2_core_audio::{
+    AudioObjectGetPropertyData, AudioObjectID, AudioObjectIsPropertySettable, AudioObjectPropertyAddress,
+    AudioObjectSetPropertyData, kAudioDevicePropertyMute, kAudioHardwarePropertyTranslateUIDToDevice,
+    kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeOutput,
+    kAudioObjectSystemObject,
+};
+use objc2_foundation::NSString;
 
-use super::{Device, Receive, Render, in_order};
+use super::{Device, Receive, Render, Volume, in_order};
 use crate::clock::now;
 
 const OPEN_TIMEOUT: Option<Duration> = Some(Duration::from_secs(10));
+/// `kAudioHardwareServiceDeviceProperty_VirtualMainVolume`: what the system's volume slider moves, also
+/// on devices that only have a volume for each channel.
+const MAIN_VOLUME: u32 = u32::from_be_bytes(*b"vmvc");
 
 pub struct System(cpal::Host);
 
@@ -22,7 +35,22 @@ impl System {
 
     pub fn speakers(&self) -> Result<Vec<Device>> {
         let outputs = self.0.output_devices().context("Could not list the speakers")?;
-        Ok(in_order(outputs.filter_map(|d| describe(&d)).collect(), |d| d.bluetooth))
+        let outputs = outputs.filter_map(|d| describe(&d)).map(|d| Device { volume: own_volume(&d.id), ..d });
+        Ok(in_order(outputs.collect(), |d| d.bluetooth))
+    }
+
+    /// A Mac takes as many speakers as its radio can serve.
+    pub fn allow_extra_speakers(&self, _allowed: bool) {}
+
+    pub fn set_volume(&self, id: &str, volume: &Volume) -> Result<()> {
+        let device = object_id(id).context("The speaker has gone away")?;
+        set(device, output_property(MAIN_VOLUME, kAudioObjectPropertyElementMain), volume.level)?;
+        for (mute, on) in mutes(device) {
+            if on != volume.muted {
+                set(device, mute, u32::from(volume.muted))?;
+            }
+        }
+        Ok(())
     }
 
     /// A Bluetooth speaker's own microphone is left out: opening it switches the speaker to
@@ -45,7 +73,93 @@ impl System {
 fn describe(device: &cpal::Device) -> Option<Device> {
     let id = device.id().ok()?.id().to_owned();
     let name = device.description().ok()?.name().trim().to_owned();
-    Some(Device { bluetooth: is_bluetooth(&id), id, name })
+    Some(Device { bluetooth: is_bluetooth(&id), id, name, volume: None, direct: false })
+}
+
+fn own_volume(id: &str) -> Option<Volume> {
+    let device = object_id(id)?;
+    let address = output_property(MAIN_VOLUME, kAudioObjectPropertyElementMain);
+    let mut settable = 0;
+    // Safety: both pointers are valid during the call.
+    let status =
+        unsafe { AudioObjectIsPropertySettable(device, NonNull::from(&address), NonNull::from(&mut settable)) };
+    if status != 0 || settable == 0 {
+        return None;
+    }
+    let level: f32 = get(device, address, None)?;
+    let mutes = mutes(device);
+    let muted = !mutes.is_empty() && mutes.iter().all(|(_, on)| *on);
+    Some(Volume { level: level.clamp(0.0, 1.0), muted, balance: vec![] })
+}
+
+/// The device's mute switches and whether they are on: one for all, or else one for each of the first
+/// two channels. Not every device has any.
+fn mutes(device: AudioObjectID) -> Vec<(AudioObjectPropertyAddress, bool)> {
+    let read = |element| {
+        let address = output_property(kAudioDevicePropertyMute, element);
+        get::<u32>(device, address, None).map(|on| (address, on != 0))
+    };
+    match read(kAudioObjectPropertyElementMain) {
+        Some(all) => vec![all],
+        None => [1, 2].into_iter().filter_map(read).collect(),
+    }
+}
+
+/// The audio system's own number for a device. It changes with every connection.
+fn object_id(id: &str) -> Option<AudioObjectID> {
+    let address = AudioObjectPropertyAddress {
+        mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain,
+    };
+    let device = get(kAudioObjectSystemObject as AudioObjectID, address, Some(&NSString::from_str(id)))?;
+    (device != 0).then_some(device)
+}
+
+fn output_property(selector: u32, element: u32) -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress { mSelector: selector, mScope: kAudioObjectPropertyScopeOutput, mElement: element }
+}
+
+/// Read a property that is a plain number.
+fn get<T: Default>(
+    object: AudioObjectID,
+    address: AudioObjectPropertyAddress,
+    question: Option<&Retained<NSString>>,
+) -> Option<T> {
+    let mut value = T::default();
+    let mut size = size_of::<T>() as u32;
+    // The system wants a pointer to the reference. NSString and CFString are the same object to it.
+    let question = question.map(Retained::as_ptr);
+    // Safety: all pointers are valid during the call, and `size` says how much room there is.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            object,
+            NonNull::from(&address),
+            question.map_or(0, |_| size_of::<*const NSString>() as u32),
+            question.as_ref().map_or(std::ptr::null(), |q| std::ptr::from_ref(q).cast::<c_void>()),
+            NonNull::from(&mut size),
+            NonNull::from(&mut value).cast(),
+        )
+    };
+    (status == 0 && size as usize == size_of::<T>()).then_some(value)
+}
+
+fn set<T>(device: AudioObjectID, address: AudioObjectPropertyAddress, value: T) -> Result<()> {
+    // Safety: both pointers are valid during the call.
+    let status = unsafe {
+        AudioObjectSetPropertyData(
+            device,
+            NonNull::from(&address),
+            0,
+            std::ptr::null(),
+            size_of::<T>() as u32,
+            NonNull::from(&value).cast(),
+        )
+    };
+    if status != 0 {
+        bail!("macOS would not change it (error {status})");
+    }
+    Ok(())
 }
 
 /// Bluetooth devices are identified by their address: `AA-BB-CC-DD-EE-FF:output`.

@@ -9,6 +9,11 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
+use super::Volume;
+
+/// 100 % in the sound server's own units.
+pub const FULL_VOLUME: f32 = 65_536.0;
+
 pub fn run(args: &[&str]) -> Result<String> {
     let output = Command::new("pactl")
         .args(args)
@@ -47,6 +52,17 @@ impl Entry {
         let rate = parts.next()?.strip_suffix("Hz")?.parse().ok()?;
         Some((rate, channels))
     }
+
+    /// From a volume such as `front-left: 24773 /  38% / -25.35 dB,   front-right: ...`. The loudest
+    /// channel is the level, as in the system's own slider.
+    pub fn volume(&self) -> Option<Volume> {
+        let channels = self.get("Volume").split(',');
+        let levels = channels.map(|c| c.split_once(": ")?.1.split(' ').next()?.parse::<u32>().ok());
+        let levels: Vec<u32> = levels.collect::<Option<_>>()?;
+        let loudest = *levels.iter().max()?;
+        let balance = levels.iter().map(|l| if loudest == 0 { 1.0 } else { *l as f32 / loudest as f32 }).collect();
+        Some(Volume { level: loudest as f32 / FULL_VOLUME, muted: self.get("Mute") == "yes", balance })
+    }
 }
 
 /// `what` is `sinks`, `sources` or `sink-inputs`.
@@ -54,7 +70,7 @@ pub fn list(what: &str) -> Result<Vec<Entry>> {
     Ok(parse(&run(&["list", what])?))
 }
 
-fn parse(text: &str) -> Vec<Entry> {
+pub fn parse(text: &str) -> Vec<Entry> {
     let mut entries: Vec<Entry> = vec![];
     for line in text.lines() {
         if let Some((_, index)) = line.split_once('#').filter(|_| !line.starts_with(['\t', ' '])) {
@@ -92,5 +108,20 @@ mod tests {
         assert_eq!(sinks[0].rate_and_channels(), Some((44_100, 2)));
         assert_eq!(sinks[1].rate_and_channels(), Some((192_000, 8)));
         assert_eq!(sinks[1].get("Missing"), "");
+    }
+
+    #[test]
+    fn volume_and_mute_are_read() {
+        let sinks = parse(
+            "Sink #1\n\tName: a\n\tMute: no\n\tVolume: front-left: 24773 /  38% / -25.35 dB,   front-right: 24000 /  37% / -26.18 dB\n\
+             \t        balance -0.03\n\tBase Volume: 65536 / 100% / 0.00 dB\n\
+             Sink #2\n\tName: b\n\tMute: yes\n\tVolume: mono: 98304 / 150% / 10.57 dB\n\
+             Sink #3\n\tName: c\n\tMute: no\n\tVolume: (invalid)\n",
+        );
+        let volume = sinks[0].volume().unwrap();
+        assert!((volume.level - 0.378).abs() < 1e-3 && !volume.muted, "{volume:?}");
+        assert_eq!(volume.balance, [1.0, 24_000.0 / 24_773.0]);
+        assert_eq!(sinks[1].volume(), Some(Volume { level: 1.5, muted: true, balance: vec![1.0] }));
+        assert_eq!(sinks[2].volume(), None);
     }
 }

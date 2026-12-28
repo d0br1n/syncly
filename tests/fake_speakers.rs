@@ -9,11 +9,11 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use syncly::config::Change;
+use syncly::config::{Change, Preferences};
 use syncly::engine::{Command as Tell, Engine, Options, Source, State, Timing, View};
 use syncly::resample::StreamResampler;
 use syncly::{audio, clock};
@@ -27,6 +27,9 @@ const SPEAKERS: [(&str, &str, u32, f64); 3] = [
     ("bluez_sink.AA_AA_AA_AA_AA_02.a2dp_sink", "Bose Mini", 48_000, 245.0),
     ("bluez_sink.AA_AA_AA_AA_AA_03.a2dp_sink", "No-name", 48_000, 130.0),
 ];
+
+/// How much later than that each speaker has become by itself, in ms.
+static SLIPPED: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
 struct Server {
     process: Child,
@@ -44,6 +47,8 @@ impl Server {
         unsafe {
             std::env::set_var("PULSE_SERVER", format!("unix:{}", socket.display()));
             std::env::set_var("PULSE_RUNTIME_PATH", dir.join("pulse"));
+            // The Bluetooth of whoever runs this is not to be touched.
+            std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", format!("unix:path={}", dir.join("no-bus").display()));
         }
         let mut command = if pipewire {
             let mut c = Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/pipewire.sh"));
@@ -117,8 +122,25 @@ const RATE: f64 = 48_000.0;
 
 fn heard(paths: &[Arc<Mutex<Heard>>], speaker: usize, sample: usize) -> f32 {
     let path = paths[speaker].lock().unwrap();
-    let lag = (SPEAKERS[speaker].3 * RATE / 1000.0) as usize + path.first;
+    let slipped = f64::from(SLIPPED[speaker].load(Ordering::Relaxed));
+    let lag = ((SPEAKERS[speaker].3 + slipped) * RATE / 1000.0) as usize + path.first;
     sample.checked_sub(lag).and_then(|i| path.samples.get(i)).copied().unwrap_or(0.0)
+}
+
+/// What each speaker's place in the room adds: how much later (ms) and how loud.
+const ECHOES: [[(f64, f32); 3]; 3] = [
+    [(4.1, 0.5), (11.3, 0.4), (23.0, 0.25)],
+    [(6.2, 0.6), (17.4, 0.4), (29.0, 0.2)],
+    [(2.9, 0.4), (9.4, 0.5), (33.3, 0.2)],
+];
+
+/// With echoes, as the microphone hears it.
+fn heard_in_the_room(paths: &[Arc<Mutex<Heard>>], speaker: usize, sample: usize) -> f32 {
+    let echo = |(ms, gain): &(f64, f32)| {
+        let earlier = sample.saturating_sub((ms * RATE / 1000.0) as usize);
+        gain * heard(paths, speaker, earlier)
+    };
+    heard(paths, speaker, sample) + ECHOES[speaker].iter().map(echo).sum::<f32>()
 }
 
 impl Room {
@@ -155,8 +177,8 @@ impl Room {
                 // Stay far enough behind for every speaker's sound to have arrived.
                 let until = ((clock::now() - 0.12).max(0.0) * RATE) as usize;
                 while next < until {
-                    let s: f32 = (0..SPEAKERS.len()).map(|i| heard(&mix_paths, i, next)).sum();
-                    mix_air.lock().unwrap().push_back(s * 0.5);
+                    let s: f32 = (0..SPEAKERS.len()).map(|i| heard_in_the_room(&mix_paths, i, next)).sum();
+                    mix_air.lock().unwrap().push_back(s * 0.3);
                     next += 1;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -172,6 +194,16 @@ impl Room {
         };
         running.push(audio::play("room", |_| Box::new(play), ok).unwrap());
         Self { paths, stop, mixer: Some(mixer), _streams: running }
+    }
+
+    /// The speaker that is making the most noise right now, if any.
+    fn loudest(&self) -> Option<usize> {
+        let peak = |path: &Arc<Mutex<Heard>>| {
+            let samples = &path.lock().unwrap().samples;
+            samples[samples.len().saturating_sub(2400)..].iter().fold(0.0, |peak: f32, s| peak.max(s.abs()))
+        };
+        let peaks: Vec<f32> = self.paths.iter().map(peak).collect();
+        (0..peaks.len()).max_by(|a, b| peaks[*a].total_cmp(&peaks[*b])).filter(|i| peaks[*i] > 0.05)
     }
 
     /// Listen for `seconds` and return, for each knock, how far apart (ms) the speakers were.
@@ -228,15 +260,30 @@ fn all(view: &View, f: impl Fn(&syncly::engine::SpeakerView) -> bool) -> bool {
     view.speakers.iter().filter(|s| s.bluetooth).filter(|s| f(s)).count() == SPEAKERS.len()
 }
 
+/// The volume the system shows for each channel of this speaker, in percent, and whether it is muted.
+fn channels(sink: &str) -> (Vec<u32>, bool) {
+    let volume = pactl(&["get-sink-volume", sink]).unwrap();
+    let percents = volume.split('/').filter_map(|p| p.trim().strip_suffix('%')?.parse().ok());
+    (percents.collect(), pactl(&["get-sink-mute", sink]).unwrap().ends_with("yes"))
+}
+
+fn system_volume(sink: &str) -> (u32, bool) {
+    let (channels, muted) = channels(sink);
+    (channels[0], muted)
+}
+
 fn record_a_knocking_file(path: &Path) {
+    let samples = (0..48_000 * 14).map(|n| {
+        let t = (n % 28_800) as f64 / RATE;
+        (0.7 * (-t * 90.0).exp() * (std::f64::consts::TAU * 1300.0 * t).sin() * 32_000.0) as i16
+    });
+    write_wav(path, samples);
+}
+
+/// The same on both sides.
+fn write_wav(path: &Path, samples: impl Iterator<Item = i16>) {
+    let samples: Vec<u8> = samples.flat_map(|s| [s, s]).flat_map(i16::to_le_bytes).collect();
     let mut wav = vec![];
-    let samples: Vec<u8> = (0..48_000 * 14)
-        .flat_map(|n| {
-            let t = (n % 28_800) as f64 / RATE;
-            let s = (0.7 * (-t * 90.0).exp() * (std::f64::consts::TAU * 1300.0 * t).sin() * 32_000.0) as i16;
-            [s, s].into_iter().flat_map(i16::to_le_bytes)
-        })
-        .collect();
     wav.extend(b"RIFF");
     wav.extend((36 + samples.len() as u32).to_le_bytes());
     wav.extend(b"WAVEfmt ");
@@ -248,6 +295,196 @@ fn record_a_knocking_file(path: &Path) {
     wav.extend((samples.len() as u32).to_le_bytes());
     wav.extend(samples);
     std::fs::write(path, wav).unwrap();
+}
+
+/// Syncly's volume slider and the system's show and move the same thing.
+fn volume_is_the_systems_own(engine: &Engine) {
+    let shown = |i: usize| {
+        let view = engine.view();
+        let speaker = view.speakers.iter().find(|s| s.id == SPEAKERS[i].0).unwrap();
+        ((speaker.settings.volume * 100.0).round() as u32, speaker.muted)
+    };
+    // The old setting is merged into the system's volume once, just as loud as before.
+    wait_for("the old volume to be merged", 3.0, || channels(SPEAKERS[0].0) == (vec![50, 25], false));
+    // This one is turned on only now. Its slider means nothing until its old setting is merged.
+    engine.send(Tell::Change(SPEAKERS[2].0.into(), Change::Enabled(true)));
+    wait_for("the old volume to be merged at once", 0.5, || system_volume(SPEAKERS[2].0) == (50, false));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!((channels(SPEAKERS[0].0), shown(0)), ((vec![50, 25], false), (50, false)), "merged only once");
+
+    // Somebody presses the buttons on the speaker, or uses the system's sound settings.
+    let (sink, ..) = SPEAKERS[1];
+    let drag = |percents: &mut dyn Iterator<Item = u32>| {
+        for percent in percents {
+            engine.send(Tell::Change(sink.into(), Change::Volume(percent as f32 / 100.0)));
+        }
+    };
+    pactl(&["set-sink-volume", sink, "38%", "19%"]).unwrap();
+    wait_for("the slider to follow", 3.0, || shown(1) == (38, false));
+    pactl(&["set-sink-mute", sink, "1"]).unwrap();
+    wait_for("muting to be noticed", 3.0, || shown(1) == (38, true));
+
+    // Dragging the slider sends many changes. The last one counts, a muted speaker is heard again, and
+    // the balance between left and right stays.
+    drag(&mut (38..=70));
+    wait_for("the system to follow", 1.0, || channels(sink) == (vec![70, 35], false));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!((channels(sink), shown(1)), ((vec![70, 35], false), (70, false)));
+
+    // Turning a muted speaker down must not let it blare on the way.
+    pactl(&["set-sink-mute", sink, "1"]).unwrap();
+    wait_for("muting to be noticed", 3.0, || shown(1) == (70, true));
+    drag(&mut (30..70).rev());
+    wait_for("the speaker to be heard again", 1.0, || {
+        let (percent, muted) = system_volume(sink);
+        assert!(muted || percent < 40, "unmuted at {percent} %");
+        !muted
+    });
+
+    // Switched to the old way, the slider leaves the speaker's own volume alone. Back again, what Syncly
+    // turned down moves into it, so the loudness stays.
+    engine.send(Tell::Change(sink.into(), Change::Enabled(true)));
+    let prefer = |own_volume| engine.send(Tell::Prefer(Preferences { own_volume, ..Preferences::default() }));
+    prefer(false);
+    wait_for("the slider to be Syncly's own", 1.0, || shown(1) == (100, false));
+    drag(&mut (50..100).rev());
+    wait_for("the slider to move", 1.0, || shown(1) == (50, false));
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(channels(sink), (vec![30, 15], false));
+    prefer(true);
+    wait_for("the volumes to be merged", 1.0, || channels(sink) == (vec![19, 9], false) && shown(1) == (19, false));
+}
+
+/// Something like music, with changing notes and a noisy beat every 0.6 s that can be told apart.
+fn record_a_song(path: &Path, seconds: usize) {
+    let mut noise = 1u32;
+    let mut smooth = 0.0;
+    let samples = (0..48_000 * seconds).map(|n| {
+        let t = n as f64 / RATE;
+        let tone = |hz: f64| (std::f64::consts::TAU * hz * t).sin();
+        let since_beat = (n % 28_800) as f64 / RATE;
+        let note = [1100.0, 1650.0, 1320.0, 2200.0, 1480.0, 990.0, 1760.0][(t / 0.3) as usize * 3 % 7];
+        noise ^= noise << 13;
+        noise ^= noise >> 17;
+        noise ^= noise << 5;
+        smooth = 0.4 * smooth + (f64::from(noise) / f64::from(u32::MAX) - 0.5);
+        let quiet = 0.02 * (tone(note) + tone(note * 1.5)) + 0.03 * smooth;
+        let beat = 0.6 * (-since_beat * 90.0).exp() * tone(1300.0);
+        ((quiet + beat).clamp(-1.0, 1.0) * 32_000.0) as i16
+    });
+    write_wav(path, samples);
+}
+
+/// A speaker's lag changes while music plays. Nobody touches anything, and it is put right.
+fn stays_together_when_a_speaker_slips(engine: &Engine, room: &Room, dir: &Path) {
+    println!("a speaker slips by 24 ms:");
+    let song = dir.join("song.wav");
+    record_a_song(&song, 90);
+    let mut player = Command::new("paplay").arg(&song).spawn().unwrap();
+    let preferences = Preferences { live_sync: true, ..engine.view().preferences };
+    engine.send(Tell::Prefer(preferences));
+    let says = |text: &str| engine.view().live.is_some_and(|(live, _)| live.contains(text));
+    wait_for("the speakers to be recognised", 20.0, || says("Keeping 3 speakers together"));
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!says("Put"), "{:?}", engine.view().live);
+    SLIPPED[1].store(24, Ordering::Relaxed);
+    let slipped = Instant::now();
+    wait_for("the speaker to be put back", 25.0, || says("Put Bose Mini back by"));
+    println!("  {:?} after {:.1} s", engine.view().live, slipped.elapsed().as_secs_f64());
+    std::thread::sleep(Duration::from_secs(1));
+    let apart = worst(&room.spread_of_knocks(5.0));
+    assert!(apart < 3.0, "{apart} ms apart");
+
+    println!("somebody turns on a speaker that was not lined up:");
+    engine.send(Tell::Change("laptop".into(), Change::Enabled(true)));
+    wait_for("the new speaker to be noticed", 8.0, || says("Line up again to include"));
+    assert!(!listening(), "the microphone is closed");
+    engine.send(Tell::Change("laptop".into(), Change::Enabled(false)));
+    wait_for("the others to be kept together again", 25.0, || says("Keeping 3 speakers together"));
+    assert!(listening());
+
+    println!("the music stops, and goes on:");
+    let _ = player.kill();
+    let _ = player.wait();
+    wait_for("the microphone to be closed", 16.0, || says("Begins when music plays") && !listening());
+    let mut player = Command::new("paplay").arg(&song).spawn().unwrap();
+    wait_for("the speakers to be recognised again", 25.0, || says("Keeping 3 speakers together") && listening());
+    std::thread::sleep(Duration::from_secs(5));
+    let apart = worst(&room.spread_of_knocks(4.0));
+    let _ = player.kill();
+    let _ = player.wait();
+    assert!(apart < 3.0, "{apart} ms apart");
+    engine.send(Tell::Prefer(Preferences { live_sync: false, ..preferences }));
+}
+
+/// The chirps are repeated until two times agree, and that changes nothing for speakers that are steady.
+fn measures_again_when_a_speaker_has_just_connected(engine: &Engine) {
+    let delays = || -> Vec<f32> {
+        let view = engine.view();
+        SPEAKERS.map(|s| view.speakers.iter().find(|v| v.id == s.0).unwrap().settings.delay_ms).to_vec()
+    };
+    let before = delays();
+    let sink = SPEAKERS[1].0;
+    let state = || engine.view().speakers.iter().find(|s| s.id == sink).map(|s| s.state.clone());
+    engine.send(Tell::Change(sink.into(), Change::Enabled(false)));
+    wait_for("the speaker to be off", 5.0, || state() == Some(State::Off));
+    engine.send(Tell::Change(sink.into(), Change::Enabled(true)));
+    wait_for("the speaker to be back", 10.0, || state() == Some(State::Ready));
+    engine.send(Tell::Measure);
+    wait_for("the measurement to start", 2.0, || engine.view().measuring.is_some());
+    let mut said: Vec<String> = vec![];
+    wait_for("the measurement to finish", 180.0, || {
+        let step = engine.view().measuring.map(|(step, _)| step);
+        let done = step.is_none();
+        said.extend(step.filter(|step| said.last() != Some(step)));
+        done
+    });
+    println!("measuring a speaker that has just connected: {said:?}");
+    assert!(said.iter().any(|step| step.starts_with("Listening once more")), "{said:?}");
+    let after = delays();
+    println!("  held back by {before:.2?} ms before, {after:.2?} ms now");
+    assert!(before.iter().zip(&after).all(|(a, b)| (a - b).abs() < 2.0));
+    assert!(engine.view().notice.is_some_and(|n| !n.problem));
+}
+
+/// Whether anybody has the microphone open.
+fn listening() -> bool {
+    let sources = pactl(&["list", "short", "sources"]).unwrap();
+    let microphone = sources.lines().find(|l| l.contains("laptop_mic")).unwrap().split_whitespace().next().unwrap();
+    let users = pactl(&["list", "short", "source-outputs"]).unwrap();
+    users.lines().any(|l| l.split_whitespace().nth(1) == Some(microphone))
+}
+
+fn refuses_to_measure_what_cannot_be_heard(engine: &Engine) {
+    let (sink, name, ..) = SPEAKERS[1];
+    let refusal = || {
+        engine.send(Tell::Measure);
+        std::thread::sleep(Duration::from_millis(300));
+        let view = engine.view();
+        assert!(view.measuring.is_none());
+        view.notice.expect("a reason").text
+    };
+    let shown = |percent: f32, muted| {
+        let view = engine.view();
+        let speaker = view.speakers.iter().find(|s| s.id == sink).unwrap();
+        (speaker.settings.volume * 100.0).round() == percent && speaker.muted == muted
+    };
+    pactl(&["set-sink-mute", sink, "1"]).unwrap();
+    wait_for("muting to be noticed", 3.0, || shown(100.0, true));
+    assert_eq!(refusal(), format!("{name} is muted. Move its volume slider, then line up again"));
+    // Unless it is left out: then the others can be measured without it.
+    engine.send(Tell::Change(sink.into(), Change::LineUp(false)));
+    engine.send(Tell::Measure);
+    wait_for("the others to be measured", 1.0, || engine.view().measuring.is_some());
+    engine.send(Tell::CancelMeasuring);
+    engine.send(Tell::Change(sink.into(), Change::LineUp(true)));
+    wait_for("the measurement to stop", 1.0, || engine.view().measuring.is_none());
+    pactl(&["set-sink-mute", sink, "0"]).unwrap();
+    pactl(&["set-sink-volume", sink, "10%"]).unwrap();
+    wait_for("the slider to follow", 3.0, || shown(10.0, false));
+    assert_eq!(refusal(), format!("{name} is turned down to 10 %. Turn it up, then line up again"));
+    engine.send(Tell::Change(sink.into(), Change::Volume(1.0)));
+    wait_for("the complaint to be withdrawn", 1.0, || engine.view().notice.is_none());
 }
 
 #[test]
@@ -263,13 +500,27 @@ fn mixed_brands_play_together() {
     pactl(&["load-module", "module-remap-source", "master=room.monitor", "source_name=laptop_mic"]).unwrap();
     pactl(&["set-default-sink", "laptop"]).unwrap();
 
+    // Saved by a version whose slider only turned down what Syncly itself sent.
+    let settings = server.dir.join("settings.json");
+    let old = |i: usize, on| format!(r#""{}":{{"enabled":{on},"volume":0.5}}"#, SPEAKERS[i].0);
+    std::fs::write(&settings, format!(r#"{{"speakers":{{{},{}}}}}"#, old(0, true), old(2, false))).unwrap();
+    pactl(&["set-sink-volume", SPEAKERS[0].0, "80%", "40%"]).unwrap();
+    pactl(&["set-sink-volume", SPEAKERS[2].0, "80%"]).unwrap();
+
     let room = Room::build();
-    let options = Options { config_path: server.dir.join("settings.json"), settle_seconds: 2.0 };
-    let engine = Engine::start(options);
+    let start = || Engine::start(Options { config_path: settings.clone(), settle_seconds: 2.0 });
+    let engine = start();
     wait_for("the speakers to be found", 5.0, || all(&engine.view(), |_| true));
     let view = engine.view();
     assert!(view.speakers[..3].iter().all(|s| s.bluetooth), "Bluetooth speakers come first");
     assert_eq!(view.microphone.as_deref(), Some("laptop_mic"));
+
+    volume_is_the_systems_own(&engine);
+    drop(engine);
+    let before = SPEAKERS.map(|s| channels(s.0));
+    let engine = start();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(SPEAKERS.map(|s| channels(s.0)), before, "starting again changes no volume");
 
     for (sink, _, _, _) in SPEAKERS {
         for change in [Change::Volume(1.0), Change::Enabled(true)] {
@@ -277,6 +528,9 @@ fn mixed_brands_play_together() {
         }
     }
     wait_for("the speakers to start", 10.0, || all(&engine.view(), |s| s.state == State::Ready));
+    wait_for("full volume", 2.0, || SPEAKERS.iter().all(|s| system_volume(s.0) == (100, false)));
+
+    refuses_to_measure_what_cannot_be_heard(&engine);
 
     println!("before measuring:");
     engine.send(Tell::Play(Some(Source::Beat)));
@@ -287,13 +541,31 @@ fn mixed_brands_play_together() {
 
     engine.send(Tell::Measure);
     wait_for("the measurement to start", 2.0, || engine.view().measuring.is_some());
-    wait_for("the measurement to finish", 40.0, || engine.view().measuring.is_none());
+    let mut turns = vec![];
+    wait_for("the measurement to finish", 100.0, || {
+        let view = engine.view();
+        let chirps = |i: &usize| view.speakers.iter().any(|s| s.id == SPEAKERS[*i].0 && s.chirping);
+        let said: Vec<usize> = (0..SPEAKERS.len()).filter(chirps).collect();
+        assert!(said.len() < 2, "one at a time: {said:?}");
+        turns.extend(said.first().copied().zip(room.loudest()));
+        view.measuring.is_none()
+    });
+    // Between the two looks the next speaker may begin, so what was said just before or after is right as well.
+    let said_around = |i: usize| turns[i.saturating_sub(1)..(i + 2).min(turns.len())].iter().map(|(said, _)| *said);
+    let right = (0..turns.len()).filter(|i| said_around(*i).any(|said| said == turns[*i].1)).count();
+    println!("said rightly who is chirping {right} of {} times", turns.len());
+    // A chirp is short, so it is only caught a few times.
+    assert!(turns.len() > 30 && right * 20 > turns.len() * 19, "{turns:?}");
+    assert!((0..SPEAKERS.len()).all(|i| turns.iter().any(|(said, _)| *said == i)), "each had its turn");
     let view = engine.view();
+    assert!(all(&view, |s| s.own_volume && !s.chirping), "{view:#?}");
     println!("notice: {:?}", view.notice);
     assert!(all(&view, |s| s.timing == Timing::Measured), "{view:#?}");
     for s in view.speakers.iter().filter(|s| s.bluetooth) {
         println!("  {} is held back {:.1} ms", s.settings.name, s.settings.delay_ms);
     }
+
+    measures_again_when_a_speaker_has_just_connected(&engine);
 
     println!("after measuring, with the test beat:");
     std::thread::sleep(Duration::from_secs(1));
@@ -317,6 +589,8 @@ fn mixed_brands_play_together() {
     assert!(captured < 3.0);
     assert!(engine.view().notice.is_none(), "{:?}", engine.view().notice);
 
+    stays_together_when_a_speaker_slips(&engine, &room, &server.dir);
+
     // Unplug one: the others carry on, and it is shown as away.
     let modules = pactl(&["list", "short", "modules"]).unwrap();
     let gone = modules.lines().find(|l| l.contains(SPEAKERS[2].0)).unwrap().split_whitespace().next().unwrap();
@@ -326,6 +600,8 @@ fn mixed_brands_play_together() {
         let state = |i: usize| view.speakers.iter().find(|s| s.id == SPEAKERS[i].0).map(|s| s.state.clone());
         state(2) == Some(State::Away) && state(0) == Some(State::Ready) && state(1) == Some(State::Ready)
     });
+    // It may vanish while its slider is being dragged. That is not an old setting to be merged later.
+    engine.send(Tell::Change(SPEAKERS[2].0.into(), Change::Volume(0.5)));
     // And back: it plays again, but its lag is no longer known. Many systems also make a new speaker
     // the default output, and it must not keep that.
     add_sink(SPEAKERS[2].0, SPEAKERS[2].1, SPEAKERS[2].2);
@@ -335,6 +611,7 @@ fn mixed_brands_play_together() {
         let back = view.speakers.iter().find(|s| s.id == SPEAKERS[2].0).unwrap();
         back.state == State::Ready && back.timing == Timing::Unknown
     });
+    assert_eq!(system_volume(SPEAKERS[2].0), (100, false), "a speaker that returns keeps its volume");
     wait_for("the default output to be taken back", 3.0, || pactl(&["get-default-sink"]).as_deref() == Some("syncly"));
 
     engine.send(Tell::Play(None));

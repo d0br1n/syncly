@@ -13,7 +13,7 @@
   <key>LSMinimumSystemVersion</key><string>14.2</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Syncly listens to a chirp from each speaker to measure how late it is. Nothing is stored or sent.</string>
+  <string>Syncly listens to a chirp from each speaker to measure how late it is and, if you turn that on, to the music to keep the speakers together. Nothing is stored or sent.</string>
   <key>NSAudioCaptureUsageDescription</key>
   <string>Syncly takes the sound this Mac is playing and sends it to all your speakers.</string>
 </dict>

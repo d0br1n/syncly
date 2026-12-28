@@ -5,11 +5,12 @@
 //! parts per million to stay there. Known changes, such as moving a delay slider, are applied at
 //! once with a short crossfade.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::calibrate::Plan;
 use crate::clock::{Clock, Line, now};
+use crate::live::{GLIDE_MS, GLIDE_MS_PER_SECOND};
 use crate::resample::Sinc;
 use crate::ring::{RATE, Ring};
 
@@ -71,6 +72,80 @@ pub struct Control {
     pub error_us: AtomicI64,
     pub locked: AtomicBool,
     pub failed: AtomicBool,
+    /// Corrections made while playing, in ms. They come on top of the delay.
+    live_ms: AtomicU32,
+    pub trail: Trail,
+}
+
+/// More than a minute of blocks, half of which can be read at any time.
+const TRAIL: usize = 16_384;
+
+/// One block of sound, as it was handed to the device.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Block {
+    /// When its first sample is heard, in seconds, as far as the device can tell. Bluetooth is often wrong
+    /// by some milliseconds, and differently every time.
+    pub heard_at: f64,
+    /// How many samples the speaker had played before.
+    pub sample: f64,
+    /// Place on the timeline of the first sample, and how much further each next one is.
+    pub frame: f64,
+    pub step: f64,
+    /// The correction made while playing that is in effect at its end, in ms.
+    pub live_ms: f64,
+}
+
+/// What a speaker has played lately. Written by its audio callback, which never waits, and read by whoever
+/// compares it with what the microphone hears.
+pub struct Trail {
+    blocks: Box<[[AtomicU64; 5]]>,
+    written: AtomicUsize,
+}
+
+impl Default for Trail {
+    fn default() -> Self {
+        Self { blocks: (0..TRAIL).map(|_| Default::default()).collect(), written: AtomicUsize::new(0) }
+    }
+}
+
+impl Trail {
+    fn push(&self, block: Block) {
+        let n = self.written.load(Ordering::Relaxed);
+        let values = [block.heard_at, block.sample, block.frame, block.step, block.live_ms];
+        for (slot, value) in self.blocks[n % TRAIL].iter().zip(values) {
+            slot.store(value.to_bits(), Ordering::Relaxed);
+        }
+        self.written.store(n + 1, Ordering::Release);
+    }
+
+    /// How many blocks there have been.
+    pub fn len(&self) -> usize {
+        self.written.load(Ordering::Acquire)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The oldest block that can still be read safely.
+    pub fn oldest(&self) -> usize {
+        self.len().saturating_sub(TRAIL / 2)
+    }
+
+    /// Block number `n`. `None` if it was too long ago or has not been yet.
+    pub fn block(&self, n: usize) -> Option<Block> {
+        let known = || (self.oldest()..self.len()).contains(&n);
+        let read = |i: usize| f64::from_bits(self.blocks[n % TRAIL][i].load(Ordering::Relaxed));
+        let block = known().then(|| Block {
+            heard_at: read(0),
+            sample: read(1),
+            frame: read(2),
+            step: read(3),
+            live_ms: read(4),
+        })?;
+        // It may have been overwritten meanwhile.
+        known().then_some(block)
+    }
 }
 
 impl Control {
@@ -78,6 +153,14 @@ impl Control {
         self.delay_ms.store(delay_ms.to_bits(), Ordering::Relaxed);
         self.gain.store(gain.to_bits(), Ordering::Relaxed);
         self.channel.store(channel as u8, Ordering::Relaxed);
+    }
+
+    pub fn set_live(&self, ms: f32) {
+        self.live_ms.store(ms.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn channel(&self) -> Channel {
+        Channel::from_u8(self.channel.load(Ordering::Relaxed))
     }
 }
 
@@ -107,8 +190,12 @@ pub struct Renderer {
     plan: Option<Arc<Plan>>,
     /// Timeline position of the next output sample.
     pos: f64,
-    /// `headroom + delay` in effect, in frames.
+    /// Samples handed to the device so far.
+    sample: f64,
+    /// `headroom + delay + live` in effect, in frames.
     offset: f64,
+    /// How much of `Control::live_ms` is in effect.
+    live_ms: f64,
     settle: Option<Settle>,
     started: bool,
     smoothed: f64,
@@ -142,7 +229,9 @@ impl Renderer {
             line,
             plan: None,
             pos: 0.0,
+            sample: 0.0,
             offset: 0.0,
+            live_ms: 0.0,
             settle: None,
             started: false,
             smoothed: 0.0,
@@ -170,18 +259,27 @@ impl Renderer {
 
         // During calibration every speaker plays undelayed, so what the microphone hears is each
         // speaker's own lag.
-        let delay = if self.plan.is_some() {
-            0.0
-        } else {
-            f32::from_bits(self.control.delay_ms.load(Ordering::Relaxed)) as f64 * RATE / 1000.0
-        };
+        let wanted_live = f64::from(f32::from_bits(self.control.live_ms.load(Ordering::Relaxed)));
+        let ahead_ms = wanted_live - self.live_ms;
+        let mut glided = 0.0;
+        if self.plan.is_some() || !self.started || ahead_ms.abs() > GLIDE_MS + 0.01 {
+            self.live_ms = wanted_live;
+        } else if ahead_ms != 0.0 {
+            let most = GLIDE_MS_PER_SECOND * dt;
+            glided = ahead_ms.clamp(-most, most) * RATE / 1000.0;
+            self.live_ms += ahead_ms.clamp(-most, most);
+        }
+        let delay_ms = f64::from(f32::from_bits(self.control.delay_ms.load(Ordering::Relaxed))) + self.live_ms;
+        let delay = if self.plan.is_some() { 0.0 } else { delay_ms * RATE / 1000.0 };
         let offset = self.shared.headroom.load(Ordering::Relaxed) as f64 + delay;
+        // Played a little slower or faster instead of jumping, so this is no news to the loop.
+        self.offset += glided;
         let target = self.line.frame_at(heard_at) - offset;
         let playing = self.follow(target, offset, dt);
 
         let nominal = RATE / self.device_rate;
         let correction = ((KP * self.smoothed + self.integral) / RATE).clamp(-MAX_CORRECTION, MAX_CORRECTION);
-        let step = nominal * (1.0 + correction);
+        let step = nominal * (1.0 + correction) - glided / frames.max(1) as f64;
 
         let (wanted_gain, channel) = if self.plan.is_some() {
             (1.0, Channel::Mono)
@@ -194,6 +292,11 @@ impl Renderer {
         let wanted_gain = if playing { wanted_gain } else { 0.0 };
         let glide = 1.0 - (-1.0 / (0.01 * self.device_rate)).exp() as f32;
 
+        if playing {
+            let (sample, frame, live_ms) = (self.sample, self.pos, self.live_ms);
+            self.control.trail.push(Block { heard_at, sample, frame, step, live_ms });
+        }
+        self.sample += frames as f64;
         for frame in out.as_chunks_mut::<2>().0 {
             self.gain += (wanted_gain - self.gain) * glide;
             let mut s = self.fetch(self.pos);
@@ -238,7 +341,7 @@ impl Renderer {
             self.offset = offset;
             self.settle = Some(Settle::default());
         }
-        if self.offset != offset {
+        if (self.offset - offset).abs() > 1e-6 {
             // A change we made ourselves is known exactly, so the loop never has to discover it.
             self.jump(self.offset - offset);
             self.offset = offset;
@@ -305,6 +408,28 @@ impl Renderer {
 mod tests {
     use super::*;
     use crate::sim::{Room, Speaker};
+
+    #[test]
+    fn small_live_corrections_glide_and_large_ones_jump() {
+        let mut room = Room::new(vec![Speaker { jitter: 0.0, ..Speaker::default() }], 5);
+        room.run(5.0, |_, _, _| {});
+        let headroom = room.shared.headroom.load(Ordering::Relaxed) as f64;
+        let behind = |room: &Room| (room.speakers[0].2.offset_frames() - headroom) / RATE * 1000.0;
+        room.speakers[0].1.set_live(0.8);
+        let mut worst = 0.0f64;
+        room.run(5.2, |_, _, ms| worst = worst.max(ms.abs()));
+        assert!((0.3..0.5).contains(&behind(&room)), "{} ms after 0.2 s at 2 ms/s", behind(&room));
+        room.run(6.0, |_, _, ms| worst = worst.max(ms.abs()));
+        assert!((behind(&room) - 0.8).abs() < 1e-3 && worst < 0.1, "{} ms, off by {worst} ms", behind(&room));
+        room.speakers[0].1.set_live(-14.2);
+        room.run(6.02, |_, _, _| {});
+        assert!((behind(&room) + 14.2).abs() < 1e-3, "{} ms at once", behind(&room));
+        let trail = &room.speakers[0].1.trail;
+        let [before, last] = [2, 1].map(|n| trail.block(trail.len() - n).unwrap());
+        assert_eq!(last.sample, before.sample + 480.0);
+        assert!((last.frame - before.frame - 480.0 * before.step).abs() < 1e-6, "one block follows the other");
+        assert!((last.heard_at * RATE - last.frame - headroom + 14.2 * 48.0).abs() < 1.0);
+    }
 
     #[test]
     fn speakers_with_wrong_clocks_stay_together() {

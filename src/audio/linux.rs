@@ -3,6 +3,7 @@
 //! Every stream has its own connection. The server treats streams on one connection as a group
 //! that must share an output, so two speakers could not play over the same one.
 
+use std::cell::RefCell;
 use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,7 +21,8 @@ use pulseaudio::protocol::{
 use pulseaudio::{AsPlaybackSource, Client};
 
 use super::pactl::{self, Entry};
-use super::{Device, Receive, Render, in_order};
+use super::slots::{self, Slots};
+use super::{Device, Receive, Render, Volume, in_order};
 use crate::capture::VIRTUAL_SINK;
 use crate::clock::now;
 
@@ -29,23 +31,81 @@ const BUFFER_SECONDS: f64 = 0.08;
 /// Size of the blocks exchanged with the server.
 const BLOCK_SECONDS: f64 = 0.02;
 const TIMING_INTERVAL: Duration = Duration::from_millis(100);
+const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const FRAME_BYTES: usize = 8;
 
 /// Marks Syncly's own streams, so they are not mistaken for something to capture.
 const OWN_STREAM: &str = "syncly.speaker";
 
-pub struct System;
+/// Wait before asking again where there is no Bluetooth service to talk to.
+const NO_BLUETOOTH_SECONDS: f64 = 30.0;
+
+pub struct System {
+    pipewire: bool,
+    extra: RefCell<Extra>,
+}
+
+/// Places for more speakers than the sound server can handle.
+enum Extra {
+    Off,
+    /// To be opened at this time.
+    Wanted(f64),
+    On(Slots),
+}
 
 impl System {
     pub fn connect() -> Result<Self> {
-        pactl::run(&["info"])?;
-        Ok(Self)
+        let pipewire = pactl::run(&["info"])?.contains("PipeWire");
+        Ok(Self { pipewire, extra: RefCell::new(Extra::Off) })
+    }
+
+    /// Whether to connect speakers that Linux itself has no room for.
+    pub fn allow_extra_speakers(&self, allowed: bool) {
+        let mut extra = self.extra.borrow_mut();
+        match (&*extra, allowed) {
+            (Extra::Off, true) => *extra = Extra::Wanted(0.0),
+            (Extra::Wanted(_) | Extra::On(_), false) => *extra = Extra::Off,
+            _ => {}
+        }
+    }
+
+    /// The speakers in those places. Trouble with them must not get in the way of the others.
+    fn extra_speakers(&self) -> Vec<Device> {
+        let mut extra = self.extra.borrow_mut();
+        let found = match &mut *extra {
+            Extra::Off => return vec![],
+            Extra::Wanted(when) if now() < *when => return vec![],
+            Extra::Wanted(_) => Slots::open().and_then(|mut slots| {
+                let found = slots.scan()?;
+                *extra = Extra::On(slots);
+                Ok(found)
+            }),
+            Extra::On(slots) => slots.scan(),
+        };
+        let found = found.unwrap_or_else(|e| {
+            log::info!("no extra places for speakers: {e:#}");
+            *extra = Extra::Wanted(now() + NO_BLUETOOTH_SECONDS);
+            vec![]
+        });
+        let device = |s: slots::Speaker| {
+            // The name the sound server would give it, so that it keeps its settings either way.
+            let id = if self.pipewire {
+                format!("bluez_output.{}.1", s.address)
+            } else {
+                format!("bluez_sink.{}.a2dp_sink", s.address)
+            };
+            Device { id, name: s.name, bluetooth: true, volume: s.volume, direct: true }
+        };
+        found.into_iter().map(device).collect()
     }
 
     pub fn speakers(&self) -> Result<Vec<Device>> {
         let sinks = pactl::list("sinks").context("Could not list the speakers")?;
-        let sinks = sinks.iter().map(device).filter(|d| d.id != VIRTUAL_SINK);
-        Ok(in_order(sinks.collect(), |d| d.bluetooth))
+        let extra = self.extra_speakers();
+        // Opening a telephone would also switch the speaker to that quality for every other program.
+        let sinks = sinks.iter().filter(|s| !is_telephone(s)).map(device);
+        let sinks = sinks.filter(|d| d.id != VIRTUAL_SINK);
+        Ok(in_order(with_extra(sinks.collect(), extra), |d| d.bluetooth))
     }
 
     /// A Bluetooth speaker's own microphone is left out: opening it switches the speaker to
@@ -56,15 +116,50 @@ impl System {
         Ok(in_order(microphones.filter(|d| !d.bluetooth).collect(), |d| d.id.starts_with("alsa_input.pci")))
     }
 
+    pub fn set_volume(&self, id: &str, volume: &Volume) -> Result<()> {
+        if let Some(address) = in_extra_place(id) {
+            return slots::set_volume(address, volume.level);
+        }
+        let channel = |share: &f32| ((volume.level * share * pactl::FULL_VOLUME).round() as u32).to_string();
+        let channels: Vec<String> = volume.balance.iter().map(channel).collect();
+        let mut args = vec!["set-sink-volume", id];
+        args.extend(channels.iter().map(String::as_str));
+        pactl::run(&args)?;
+        pactl::run(&["set-sink-mute", id, if volume.muted { "1" } else { "0" }])?;
+        Ok(())
+    }
+
     pub fn default_microphone(&self) -> Option<String> {
         pactl::run(&["get-default-source"]).ok()
     }
 }
 
+/// Bluetooth carries calls in mono at no more than 32 kHz, and music never below 44.1 kHz.
+fn is_telephone(sink: &Entry) -> bool {
+    let called = sink.rate_and_channels().is_some_and(|(rate, channels)| rate <= 32_000 && channels == 1);
+    called && sink.get("Name").starts_with("bluez_")
+}
+
+/// The Bluetooth address in the name of an output.
+fn address(id: &str) -> Option<&str> {
+    id.split('.').find(|part| part.len() == 17 && part.bytes().filter(|b| *b == b'_').count() == 5)
+}
+
+fn in_extra_place(id: &str) -> Option<&str> {
+    address(id).filter(|a| slots::has(a))
+}
+
+/// The sound server may offer a speaker it had no room for as well, but only as a telephone.
+fn with_extra(mut sinks: Vec<Device>, extra: Vec<Device>) -> Vec<Device> {
+    sinks.retain(|sink| extra.iter().all(|e| address(&e.id) != address(&sink.id)));
+    sinks.extend(extra);
+    sinks
+}
+
 fn device(entry: &Entry) -> Device {
     let id = entry.get("Name").to_owned();
     let name = Some(entry.get("Description")).filter(|d| !d.is_empty()).unwrap_or(&id).to_owned();
-    Device { bluetooth: id.starts_with("bluez_"), id, name }
+    Device { bluetooth: id.starts_with("bluez_"), id, name, volume: entry.volume(), direct: false }
 }
 
 fn rate_and_channels(what: &str, id: &str) -> Result<(u32, u8)> {
@@ -122,6 +217,21 @@ impl Stream {
         });
         Self { stop, watcher: Some(watcher) }
     }
+
+    /// Run `work` until it is told to stop. If it ends before that, the stream has failed.
+    fn run(failed: Arc<AtomicBool>, work: impl FnOnce(&AtomicBool) -> Result<()> + Send + 'static) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let watcher = std::thread::spawn(move || {
+            if let Err(e) = work(&stopping) {
+                log::warn!("a stream ended: {e:#}");
+                // Give the speaker a moment before it is tried again.
+                std::thread::park_timeout(RETRY_INTERVAL);
+                failed.store(true, Ordering::Relaxed);
+            }
+        });
+        Self { stop, watcher: Some(watcher) }
+    }
 }
 
 impl Drop for Stream {
@@ -136,6 +246,11 @@ impl Drop for Stream {
 
 /// Play on a speaker. `start` gets the sample rate and returns what fills the blocks.
 pub fn play(id: &str, start: impl FnOnce(f64) -> Render, failed: Arc<AtomicBool>) -> Result<Stream> {
+    if let Some(address) = in_extra_place(id) {
+        let mut render = start(slots::rate(address).context("The speaker has gone away")?);
+        let address = address.to_owned();
+        return Ok(Stream::run(failed, move |stop| slots::feed(&address, &mut render, stop)));
+    }
     let (rate, _) = rate_and_channels("sinks", id).context("The speaker could not be opened")?;
     let connection = Connection::open()?;
     let mut render = start(rate as f64);
@@ -196,7 +311,7 @@ pub fn play(id: &str, start: impl FnOnce(f64) -> Render, failed: Arc<AtomicBool>
             let old = anchor.lock().unwrap().replace(new);
             let moved = old.map_or(0.0, |old| new.1 - old.1 - (new.0 - old.0) as f64 / byte_rate);
             if moved.abs() > 0.005 {
-                log::info!("{name}: sound is now heard {:.1} ms later than expected", moved * 1000.0);
+                log::debug!("{name}: sound is now heard {:.1} ms later than expected", moved * 1000.0);
             }
         }
         Ok(())
@@ -289,5 +404,42 @@ fn flags() -> StreamFlags {
         // If the device goes away, end. Do not carry on somewhere else.
         no_move: true,
         ..StreamFlags::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_telephone_is_not_a_speaker() {
+        let sink = |name: &str, format: &str| {
+            let text = format!("Sink #1\n\tName: {name}\n\tSample Specification: {format}\n");
+            is_telephone(&pactl::parse(&text)[0])
+        };
+        assert!(sink("bluez_output.AA_AA_AA_AA_AA_03.1", "s16le 1ch 16000Hz"));
+        assert!(!sink("bluez_output.AA_AA_AA_AA_AA_03.1", "s16le 2ch 48000Hz"));
+        assert!(!sink("bluez_output.AA_AA_AA_AA_AA_03.1", "s16le 1ch 44100Hz"));
+        assert!(!sink("alsa_output.usb-headset", "s16le 1ch 16000Hz"));
+    }
+
+    #[test]
+    fn a_speaker_in_an_extra_place_is_listed_once() {
+        let speaker = |id: &str, name: &str| Device {
+            id: id.into(),
+            name: name.into(),
+            bluetooth: true,
+            volume: None,
+            direct: false,
+        };
+        let sinks = vec![
+            speaker("bluez_output.AA_AA_AA_AA_AA_01.1", "Bose"),
+            speaker("bluez_output.AA_AA_AA_AA_AA_03.1", "JBL, as a telephone"),
+            speaker("alsa_output.pci-0000_00_1f.3.analog-stereo", "Laptop"),
+        ];
+        let names = |devices: Vec<Device>| devices.into_iter().map(|d| d.name).collect::<Vec<_>>();
+        let extra = vec![speaker("bluez_output.AA_AA_AA_AA_AA_03.1", "JBL")];
+        assert_eq!(names(with_extra(sinks.clone(), extra)), ["Bose", "Laptop", "JBL"]);
+        assert_eq!(names(with_extra(sinks, vec![])).len(), 3);
     }
 }

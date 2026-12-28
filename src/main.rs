@@ -11,7 +11,7 @@ fn main() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_app_id("syncly")
-            .with_inner_size([520.0, 760.0])
+            .with_inner_size([920.0, 536.0])
             .with_min_inner_size([420.0, 400.0]),
         ..Default::default()
     };

@@ -91,6 +91,27 @@ fn two_outputs_play_together() {
     assert!(high - low < 2.0, "wandered by {} ms", high - low);
 }
 
+#[test]
+#[ignore = "needs BlackHole; see the top of this file"]
+fn the_volume_slider_moves_the_devices_own() {
+    let system = audio::System::connect().unwrap();
+    let own = || system.speakers().unwrap().into_iter().find(|s| s.id == OUTPUTS[0]).unwrap().volume.unwrap();
+    let near = |level: f32| move |v: audio::Volume| (v.level - level).abs() < 0.02 && !v.muted;
+    let dir = std::env::temp_dir().join(format!("syncly-mac-volume-{}", std::process::id()));
+    let engine = Engine::start(Options { config_path: dir.join("settings.json"), settle_seconds: 1.0 });
+    let shown = || engine.view().speakers.into_iter().find(|s| s.id == OUTPUTS[0]);
+    wait_for("the output to be found", 10.0, || shown().is_some());
+
+    engine.send(Command::Change(OUTPUTS[0].into(), Change::Volume(0.4)));
+    wait_for("the system to follow", 3.0, || near(0.4)(own()));
+    system.set_volume(OUTPUTS[0], &audio::Volume { level: 0.7, muted: true, balance: vec![] }).unwrap();
+    wait_for("the slider to follow", 3.0, || {
+        shown().is_some_and(|s| s.muted && (s.settings.volume - 0.7).abs() < 0.02)
+    });
+    engine.send(Command::Change(OUTPUTS[0].into(), Change::Volume(1.0)));
+    wait_for("sound to be back", 3.0, || near(1.0)(own()));
+}
+
 /// The terminal needs permission: System Settings, Privacy & Security, Screen & System Audio
 /// Recording.
 #[test]

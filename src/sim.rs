@@ -38,14 +38,33 @@ pub struct Speaker {
     pub reported: f64,
     /// Callbacks are late by up to this long, in seconds.
     pub jitter: f64,
+    /// The reported latency is wrong by up to this much either way, differently every 0.1 s, as PipeWire's
+    /// is for Bluetooth.
+    pub misreported: f64,
     /// (extra delay in seconds, gain relative to the direct sound)
     pub echoes: Vec<(f64, f64)>,
     pub level: f64,
+    /// It has gone: nothing is asked for any more.
+    pub gone: bool,
+    /// How much later it is at time 0, and within how many seconds a good part of that goes away, as with Bluetooth
+    /// speakers that have just been connected. In seconds.
+    pub settles: (f64, f64),
 }
 
 impl Default for Speaker {
     fn default() -> Self {
-        Self { rate: 48_000.0, ppm: 0.0, hidden: 0.0, reported: 0.02, jitter: 0.003, echoes: vec![], level: 1.0 }
+        Self {
+            rate: 48_000.0,
+            ppm: 0.0,
+            hidden: 0.0,
+            reported: 0.02,
+            jitter: 0.003,
+            misreported: 0.0,
+            echoes: vec![],
+            level: 1.0,
+            gone: false,
+            settles: (0.0, 1.0),
+        }
     }
 }
 
@@ -53,10 +72,15 @@ pub struct Room {
     pub shared: Arc<Shared>,
     pub speakers: Vec<(Speaker, Arc<Control>, Renderer)>,
     rng: Rng,
-    /// What each speaker played: time of its first sample, then the samples.
+    /// By how much each speaker's latency is misreported right now.
+    wrong_by: Vec<f64>,
+    /// What each speaker played, without bass, because small speakers have none.
     played: Vec<Vec<f32>>,
+    bass: Vec<f64>,
     blocks: Vec<u64>,
     began: f64,
+    /// Remember everything that was played instead of only the last `run`.
+    pub remember: bool,
 }
 
 const BLOCK: usize = 480;
@@ -76,7 +100,17 @@ impl Room {
                 (s, control, renderer)
             })
             .collect();
-        Self { shared, speakers, rng: Rng::new(seed), played: vec![vec![]; count], blocks: vec![0; count], began: 0.0 }
+        Self {
+            shared,
+            speakers,
+            rng: Rng::new(seed),
+            wrong_by: vec![0.0; count],
+            played: vec![vec![]; count],
+            bass: vec![0.0; count],
+            blocks: vec![0; count],
+            began: 0.0,
+            remember: false,
+        }
     }
 
     fn block_time(speaker: &Speaker, block: u64) -> f64 {
@@ -88,15 +122,26 @@ impl Room {
     pub fn run(&mut self, until: f64, mut check: impl FnMut(usize, f64, f64)) {
         self.began = f64::INFINITY;
         for (i, (speaker, _, renderer)) in self.speakers.iter_mut().enumerate() {
-            self.played[i].clear();
+            if !self.remember {
+                self.played[i].clear();
+            }
             let mut out = [0.0f32; BLOCK * 2];
             loop {
                 let time = Self::block_time(speaker, self.blocks[i]);
-                if time >= until {
+                if time >= until || speaker.gone {
                     break;
                 }
-                renderer.render(&mut out, time + self.rng.uniform() * speaker.jitter + speaker.reported);
-                self.played[i].extend(out.iter().step_by(2));
+                if self.blocks[i] % 10 == 0 {
+                    self.wrong_by[i] = (self.rng.uniform() * 2.0 - 1.0) * speaker.misreported;
+                }
+                let late = self.rng.uniform() * speaker.jitter + self.wrong_by[i];
+                renderer.render(&mut out, time + late + speaker.reported);
+                let low = &mut self.bass[i];
+                let share = 1.0 - (-std::f64::consts::TAU * 250.0 / speaker.rate).exp();
+                self.played[i].extend(out.iter().step_by(2).map(|&s| {
+                    *low += (f64::from(s) - *low) * share;
+                    (f64::from(s) - *low) as f32
+                }));
                 self.blocks[i] += 1;
                 let ideal = self.shared.clock.get().frame_at(time + speaker.reported + speaker.jitter / 2.0);
                 let next = ideal + BLOCK as f64 * RATE / speaker.rate - renderer.offset_frames();
@@ -113,21 +158,15 @@ impl Room {
             let first_block = self.blocks[i] - (self.played[i].len() / BLOCK) as u64;
             let true_rate = speaker.rate * (1.0 + speaker.ppm * 1e-6);
             let start = Self::block_time(speaker, first_block) + speaker.reported + speaker.hidden;
-            // Small speakers have no bass.
-            let mut low = 0.0f64;
-            let thin: Vec<f64> = self.played[i]
-                .iter()
-                .map(|&s| {
-                    low += (s as f64 - low) * (1.0 - (-std::f64::consts::TAU * 250.0 / speaker.rate).exp());
-                    (s as f64 - low) * speaker.level
-                })
-                .collect();
+            let thin = |k: usize| f64::from(self.played[i][k]);
             for (extra, gain) in std::iter::once((0.0, 1.0)).chain(speaker.echoes.iter().copied()) {
                 for (n, out) in samples.iter_mut().enumerate() {
-                    let pos = (from + n as f64 / rate - start - extra) * true_rate;
-                    if pos >= 0.0 && (pos as usize) + 1 < thin.len() {
+                    let time = from + n as f64 / rate;
+                    let settling = speaker.settles.0 * (-time / speaker.settles.1).exp();
+                    let pos = (time - start - extra - settling) * true_rate;
+                    if pos >= 0.0 && (pos as usize) + 1 < self.played[i].len() {
                         let k = pos as usize;
-                        *out += gain * (thin[k] + (thin[k + 1] - thin[k]) * (pos - k as f64));
+                        *out += speaker.level * gain * (thin(k) + (thin(k + 1) - thin(k)) * (pos - k as f64));
                     }
                 }
             }
@@ -135,6 +174,18 @@ impl Room {
         let samples = samples.iter().map(|s| (s + noise * self.rng.gauss()) as f32).collect();
         // The app thinks the microphone runs at exactly 48 kHz and knows its start only roughly.
         Recording { samples, rate: 48_000.0, start: from + 0.03 }
+    }
+
+    pub fn chirps_intended(&self, plan: &Plan) -> Vec<f64> {
+        let headroom = self.shared.headroom.load(std::sync::atomic::Ordering::Relaxed) as f64;
+        plan.intended(self.shared.clock.get(), headroom)
+    }
+
+    /// When each chirp was played, as well as the app can tell.
+    pub fn chirps_played(&self, plan: &Plan) -> Vec<f64> {
+        let trails: Vec<_> = self.speakers.iter().map(|s| &s.1.trail).collect();
+        let headroom = self.shared.headroom.load(std::sync::atomic::Ordering::Relaxed) as f64;
+        crate::pace::chirps_played(plan, &trails, self.shared.clock.get(), headroom)
     }
 
     pub fn play_plan(&mut self, start: f64) -> Arc<Plan> {

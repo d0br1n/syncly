@@ -12,7 +12,18 @@ trap 'rm -rf "$root"' EXIT
 install -Dm755 target/release/syncly "$root/usr/bin/syncly"
 install -Dm644 packaging/linux/syncly.desktop "$root/usr/share/applications/syncly.desktop"
 install -Dm644 packaging/icon.svg "$root/usr/share/icons/hicolor/scalable/apps/syncly.svg"
-mkdir -p "$root/DEBIAN" dist
+install -Dm644 assets/fonts/Figtree-OFL.txt "$root/usr/share/doc/syncly/Figtree-OFL.txt"
+mkdir -p "$root/DEBIAN" "$root/usr/share/doc/syncly" dist
+cat > "$root/usr/share/doc/syncly/copyright" <<COPYRIGHT
+Syncly, https://github.com/d0br1n/syncly
+Copyright (C) 2026 d0br1n
+
+Syncly is free software under the GNU General Public License, version 3. It comes without any
+warranty. On Debian systems the licence is in /usr/share/common-licenses/GPL-3.
+
+The font in the window is Figtree, copyright 2022 The Figtree Project Authors, under the SIL Open Font
+License, version 1.1. That licence is in Figtree-OFL.txt beside this file.
+COPYRIGHT
 # The window toolkit loads the graphics and keyboard libraries at run time, so they are listed by
 # hand. pulseaudio-utils provides pactl and works with PipeWire too.
 cat > "$root/DEBIAN/control" <<CONTROL

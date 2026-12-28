@@ -17,9 +17,11 @@ pub struct Speaker {
     pub name: String,
     pub enabled: bool,
     pub delay_ms: f32,
-    /// 0 to 1.
+    /// 0 to 1. What Syncly itself turns down. Not used while the slider moves the speaker's own volume.
     pub volume: f32,
     pub channel: Channel,
+    /// Whether to measure it with the others. Headphones, for example, are too quiet for that.
+    pub line_up: bool,
 }
 
 /// One setting at a time, so that changing the volume can never bring back an old delay.
@@ -29,6 +31,7 @@ pub enum Change {
     Volume(f32),
     Delay(f32),
     Channel(Channel),
+    LineUp(bool),
 }
 
 impl Speaker {
@@ -38,13 +41,59 @@ impl Speaker {
             Change::Volume(volume) => self.volume = volume.clamp(0.0, 1.0),
             Change::Delay(ms) => self.delay_ms = ms.clamp(0.0, MAX_DELAY_MS),
             Change::Channel(channel) => self.channel = channel,
+            Change::LineUp(on) => self.line_up = on,
         }
     }
 }
 
 impl Default for Speaker {
     fn default() -> Self {
-        Self { name: String::new(), enabled: false, delay_ms: 0.0, volume: 0.8, channel: Channel::Stereo }
+        Self {
+            name: String::new(),
+            enabled: false,
+            delay_ms: 0.0,
+            volume: 1.0,
+            channel: Channel::Stereo,
+            line_up: true,
+        }
+    }
+}
+
+/// The smallest slips worth correcting, and the largest that may be left alone. Moving the computer by half a
+/// metre already looks like 3 ms.
+pub const LIVE_FROM_MS: std::ops::RangeInclusive<f32> = 2.5..=20.0;
+
+/// How Syncly behaves, for all speakers.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    /// The volume sliders move the speakers' own volume, not just what Syncly sends them.
+    pub own_volume: bool,
+    /// Do not line up speakers that are muted or turned down too far to be heard.
+    pub check_volume: bool,
+    /// Play the chirps again until two times agree, when it is not certain that the speakers keep their timing.
+    pub repeat_chirps: bool,
+    /// Connect speakers that Linux itself has no room for.
+    pub extra_speakers: bool,
+    /// Keep the microphone on while music plays, and correct speakers that slip.
+    pub live_sync: bool,
+    /// Slips smaller than this are left alone, in ms.
+    pub live_from_ms: f32,
+    /// Buttons and lights in the window move smoothly.
+    pub animations: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            own_volume: true,
+            check_volume: true,
+            repeat_chirps: true,
+            extra_speakers: true,
+            live_sync: false,
+            live_from_ms: 3.0,
+            animations: true,
+        }
     }
 }
 
@@ -55,6 +104,7 @@ pub struct Config {
     pub speakers: BTreeMap<String, Speaker>,
     /// Chosen microphone, by device id.
     pub microphone: Option<String>,
+    pub preferences: Preferences,
 }
 
 impl Config {
@@ -92,11 +142,27 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("syncly-config-{}", std::process::id()));
         let path = dir.join("nested").join("settings.json");
         let mut config = Config::default();
-        let speaker =
-            Speaker { name: "JBL".into(), enabled: true, delay_ms: 183.5, volume: 0.4, channel: Channel::Left };
+        let speaker = Speaker {
+            name: "JBL".into(),
+            enabled: true,
+            delay_ms: 183.5,
+            volume: 0.4,
+            channel: Channel::Left,
+            line_up: false,
+        };
         config.speakers.insert("jbl".into(), speaker);
         config.save(&path).unwrap();
         assert_eq!(Config::load(&path), config);
+
+        // Written before there were any preferences.
+        std::fs::write(&path, r#"{"speakers":{},"microphone":null}"#).unwrap();
+        assert_eq!(Config::load(&path).preferences, Preferences::default());
+        std::fs::write(&path, r#"{"preferences":{"check_volume":false}}"#).unwrap();
+        assert_eq!(Config::load(&path).preferences, Preferences { check_volume: false, ..Preferences::default() });
+
+        config.preferences.animations = false;
+        config.save(&path).unwrap();
+        assert!(!Config::load(&path).preferences.animations);
 
         std::fs::write(&path, "{ not json").unwrap();
         assert_eq!(Config::load(&path), Config::default());

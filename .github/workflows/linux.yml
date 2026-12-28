@@ -1,7 +1,11 @@
 name: Linux
-on: [push, workflow_dispatch]
+on:
+  workflow_dispatch:
+  workflow_call:
+  push:
+    branches: ["**"]
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: linux-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 permissions:
   contents: read
@@ -12,8 +16,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y pulseaudio pulseaudio-utils
+      - run: sudo apt-get update && sudo apt-get install -y pulseaudio pulseaudio-utils dbus
       - run: cargo test --release --lib
+      - run: cargo test --release --test fake_bluetooth
       - run: cargo test --release --test fake_speakers -- --ignored --nocapture
       - run: cargo build --release && packaging/linux/build-deb.sh
       - uses: actions/upload-artifact@v4

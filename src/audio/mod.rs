@@ -12,17 +12,35 @@ mod platform;
 
 #[cfg(target_os = "linux")]
 pub mod pactl;
+#[cfg(target_os = "linux")]
+pub mod sbc;
+#[cfg(target_os = "linux")]
+pub mod slots;
 
 #[cfg(target_os = "linux")]
 pub use platform::streams_elsewhere;
 pub use platform::{Stream, System, play, record};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A device's own volume, which its buttons and the system's sound settings change too.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Volume {
+    /// 0 to 1, as the system's own slider shows it. Some systems can go beyond 1.
+    pub level: f32,
+    pub muted: bool,
+    /// How loud each channel is compared with the loudest. Empty if the system looks after that.
+    pub balance: Vec<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Device {
     /// Stays the same when a device is reconnected.
     pub id: String,
     pub name: String,
     pub bluetooth: bool,
+    /// `None` when the system offers no control over it.
+    pub volume: Option<Volume>,
+    /// Syncly plays to it without going through the sound server.
+    pub direct: bool,
 }
 
 /// Fills a block of stereo samples, given the time (see `clock::now`) its first frame is heard.

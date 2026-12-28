@@ -29,7 +29,7 @@ impl Capture {
     pub fn start(shared: Arc<Shared>, link: Link) -> Result<Self> {
         let sink = VirtualSink::create()?;
         let stream = feed_from(&format!("{VIRTUAL_SINK}.monitor"), shared, link)?;
-        let known = audio::System.speakers()?.into_iter().map(|d| d.id).collect();
+        let known = audio::System::connect()?.speakers()?.into_iter().map(|d| d.id).collect();
         let capture = Self { _stream: stream, sink, known, device_appeared: f64::NEG_INFINITY };
         capture.fetch_streams();
         Ok(capture)

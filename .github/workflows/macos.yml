@@ -2,12 +2,12 @@ name: macOS
 # Mac minutes count tenfold, so this only runs when something specific to the Mac changes.
 on:
   workflow_dispatch:
+  workflow_call:
   push:
-    tags: ["v*"]
     branches: ["**"]
     paths: ["src/audio/macos.rs", "src/capture/macos.rs", "packaging/macos/**", "tests/mac_audio.rs", ".github/workflows/macos.yml"]
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: macos-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 permissions:
   contents: read
@@ -42,7 +42,13 @@ jobs:
           pgrep -x syncly
           pkill -TERM -x syncly && sleep 3
           ! pgrep -x syncly
+      - name: The disk image holds the same app
+        run: |
+          hdiutil attach -quiet -mountpoint /tmp/syncly dist/*.dmg
+          codesign --verify --strict /tmp/syncly/Syncly.app
+          test -x /tmp/syncly/Syncly.app/Contents/MacOS/syncly
+          hdiutil detach -quiet /tmp/syncly
       - uses: actions/upload-artifact@v4
         with:
           name: syncly-macos
-          path: dist/*.zip
+          path: dist/*.dmg

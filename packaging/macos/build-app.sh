@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds dist/Syncly-<version>-macos.zip, for both Apple and Intel Macs. Needs Rust and Xcode's
+# Builds dist/Syncly-<version>-macos.dmg, for both Apple and Intel Macs. Needs Rust and Xcode's
 # command line tools.
 set -eu
 cd "$(dirname "$0")/../.."
@@ -13,6 +13,8 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 lipo -create -output "$app/Contents/MacOS/syncly" \
   target/aarch64-apple-darwin/release/syncly target/x86_64-apple-darwin/release/syncly
+cp LICENSE "$app/Contents/Resources/LICENSE"
+cp assets/fonts/Figtree-OFL.txt "$app/Contents/Resources/Figtree-OFL.txt"
 sed "s/VERSION/$version/" packaging/macos/Info.plist > "$app/Contents/Info.plist"
 
 icons=$(mktemp -d)/Syncly.iconset
@@ -27,4 +29,9 @@ iconutil -c icns "$icons" -o "$app/Contents/Resources/Syncly.icns"
 # macOS would refuse to run it at all.
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
-ditto -c -k --keepParent "$app" "dist/Syncly-$version-macos.zip"
+
+# A disk image, not a zip: some programs unpack zips without the permission to run what is in them.
+disk=$(mktemp -d)
+ditto "$app" "$disk/Syncly.app"
+ln -s /Applications "$disk/Applications"
+hdiutil create -quiet -ov -format UDZO -volname Syncly -srcfolder "$disk" "dist/Syncly-$version-macos.dmg"
