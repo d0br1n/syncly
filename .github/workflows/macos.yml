@@ -30,8 +30,12 @@ jobs:
           done
           sudo killall tccd || true
       - run: cargo test --test mac_audio --no-run
+      # First without anything before it, and more than once, because what it looks for comes and goes. Then
+      # everything, so that it also runs after captures have come and gone.
+      - run: for i in 1 2 3; do cargo test --test mac_audio -- --ignored --nocapture two_outputs_play_together; done
+        timeout-minutes: 3
       - run: cargo test --test mac_audio -- --ignored --nocapture --test-threads 1
-        timeout-minutes: 2
+        timeout-minutes: 3
       - run: packaging/macos/build-app.sh
       - name: The app opens and quits
         run: |

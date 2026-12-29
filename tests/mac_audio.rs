@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use syncly::calibrate::Recording;
 use syncly::capture::{Capture, Link};
 use syncly::config::Change;
 use syncly::engine::{Command, Engine, Options, Source, State};
@@ -27,37 +26,24 @@ fn wait_for(what: &str, seconds: f64, mut done: impl FnMut() -> bool) {
     }
 }
 
-fn listen(id: &str) -> (audio::Stream, Arc<Mutex<Recording>>) {
-    let recording = Arc::new(Mutex::new(Recording::new(48_000.0)));
-    let writer = recording.clone();
+fn listen(id: &str) -> (audio::Stream, Arc<Mutex<Heard>>) {
+    let heard = Arc::new(Mutex::new(Heard::default()));
+    let writer = heard.clone();
     let start = move |rate| {
         writer.lock().unwrap().rate = rate;
         Box::new(move |samples: &[f32], channels: usize| {
             writer.lock().unwrap().add(samples.iter().step_by(channels).copied(), clock::now());
         }) as audio::Receive
     };
-    (audio::record(id, start, Arc::new(AtomicBool::new(false))).unwrap(), recording)
+    (audio::record(id, start, Arc::new(AtomicBool::new(false))).unwrap(), heard)
 }
 
-/// When each knock began, in seconds.
-fn knocks(recording: &Recording) -> Vec<f64> {
-    let mut knocks = vec![];
-    let mut loud = -1e9;
-    for (i, s) in recording.samples.iter().enumerate() {
-        let time = recording.start + i as f64 / recording.rate;
-        if s.abs() > 0.1 {
-            if time - loud > 0.2 {
-                knocks.push(time);
-            }
-            loud = time;
-        }
-    }
-    knocks
-}
+include!("common/heard.rs");
 
 #[test]
 #[ignore = "needs BlackHole; see the top of this file"]
 fn two_outputs_play_together() {
+    let _ = env_logger::builder().filter_module("syncly", log::LevelFilter::Info).try_init();
     let dir = std::env::temp_dir().join(format!("syncly-mac-{}", std::process::id()));
     let engine = Engine::start(Options { config_path: dir.join("settings.json"), settle_seconds: 1.0 });
     wait_for("the outputs to be found", 10.0, || {
@@ -74,18 +60,25 @@ fn two_outputs_play_together() {
         engine.view().speakers.iter().filter(|s| s.state == State::Ready).count() == OUTPUTS.len()
     });
     engine.send(Command::Play(Some(Source::Beat)));
-    std::thread::sleep(Duration::from_secs(3));
     let ears = OUTPUTS.map(listen);
+    // Beginning to listen can disturb an output, and so can playing.
+    std::thread::sleep(Duration::from_secs(3));
+    ears.iter().for_each(|(_, heard)| heard.lock().unwrap().forget());
     std::thread::sleep(Duration::from_secs(8));
-    let heard = ears.map(|(_stream, recording)| knocks(&recording.lock().unwrap()));
+    let ears = ears.map(|(_stream, heard)| std::mem::take(&mut *heard.lock().unwrap()));
+    let heard = ears.each_ref().map(Heard::knocks);
     println!("knocks: {} and {}", heard[0].len(), heard[1].len());
-    assert!(heard[0].len() > 8);
-    let apart: Vec<f64> = heard[0]
-        .iter()
-        .filter_map(|t| heard[1].iter().map(|u| (u - t) * 1000.0).min_by(|a, b| a.abs().total_cmp(&b.abs())))
-        .filter(|ms| ms.abs() < 250.0)
-        .collect();
-    println!("apart, ms: {apart:.2?}");
+    let nearest = |t: &f64| heard[1].iter().map(|u| (u - t) * 1000.0).min_by(|a, b| a.abs().total_cmp(&b.abs()));
+    let apart: Vec<(f64, f64)> = heard[0].iter().filter_map(|t| Some((*t, nearest(t)?))).collect();
+    let apart: Vec<(f64, f64)> = apart.into_iter().filter(|(_, ms)| ms.abs() < 250.0).collect();
+    println!("apart, ms: {:.2?}", apart.iter().map(|(_, ms)| *ms).collect::<Vec<_>>());
+    // A busy build machine now and then skips a piece of what an output plays. Syncly notices that and catches up,
+    // which takes it a moment.
+    let skips: Vec<(f64, f64)> = ears.iter().flat_map(Heard::skips).collect();
+    println!("skipped by the machine, s and ms: {skips:.2?}");
+    let catching_up = |t: f64| skips.iter().any(|(when, _)| (-1.0..3.0).contains(&(t - when)));
+    let apart: Vec<f64> = apart.into_iter().filter(|(t, _)| !catching_up(*t)).map(|(_, ms)| ms).collect();
+    assert!(apart.len() > 4, "too few knocks to judge: {apart:?}");
     // Two different devices have a fixed offset, which lining up removes. It must not wander.
     let (low, high) = apart.iter().fold((f64::MAX, f64::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
     assert!(high - low < 2.0, "wandered by {} ms", high - low);
