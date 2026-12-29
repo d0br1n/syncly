@@ -113,10 +113,21 @@ fn says(harness: &Shown, text: &str) -> bool {
 }
 
 fn roll(harness: &mut Shown, at: Pos2, lines: f32) {
+    scroll(harness, at, MouseWheelUnit::Line, MouseWheelSource::Unknown, vec2(0.0, lines));
+}
+
+fn scroll(harness: &mut Shown, at: Pos2, unit: MouseWheelUnit, source: MouseWheelSource, delta: Vec2) {
     harness.hover_at(at);
-    let (unit, source) = (MouseWheelUnit::Line, MouseWheelSource::Unknown);
     let (phase, modifiers) = (TouchPhase::Move, Modifiers::NONE);
-    harness.event(Event::MouseWheel { unit, delta: vec2(0.0, lines), phase, source, modifiers });
+    harness.event(Event::MouseWheel { unit, delta, phase, source, modifiers });
+    harness.step();
+}
+
+/// Presses and lets go with the mouse, wherever that is by now.
+fn click_at(harness: &mut Shown, at: Pos2) {
+    harness.drag_at(at);
+    harness.step();
+    harness.drop_at(at);
     harness.step();
 }
 
@@ -178,6 +189,8 @@ fn a_speaker_says_how_it_is() {
         assert_eq!(status(&view.speakers[0], &view), (text, tone));
     };
     is(&|_| {}, "Lined up", Tone::Fine);
+    is(&|s| s.timing = Timing::ForNow, "Lined up for now", Tone::Look);
+    is(&|s| s.timing = Timing::Measured, "Lined up", Tone::Fine);
     is(&|s| s.muted = true, "Muted", Tone::Look);
     is(&|s| (s.muted, s.timing) = (false, Timing::Unknown), "Needs lining up", Tone::Look);
     is(&|s| s.timing = Timing::NotHeard, "Not heard by the microphone", Tone::Look);
@@ -255,6 +268,167 @@ fn start_and_stop() {
     assert!(click(view.clone(), "Test beat").is_empty());
     assert!(matches!(click(view, "Stop")[..], [Command::Play(None)]));
     assert!(click(View::default(), "Start").is_empty(), "nothing to play on");
+}
+
+#[test]
+fn a_double_click_counts_once() {
+    let measuring = Some(("Listening to each speaker. Keep quiet".to_owned(), 0.4));
+    let stopped = View { source: None, ..playing(&["JBL", "Bose"]) };
+    for (view, label) in [
+        (stopped, "Start"),
+        (playing(&["JBL", "Bose"]), "Stop"),
+        (View { measuring, ..playing(&["JBL", "Bose"]) }, "Cancel"),
+    ] {
+        for engine_is_quick in [false, true] {
+            let mut harness = show_with(WINDOW, 0.05, view.clone());
+            let button = harness.get_by_label(label).rect().center();
+            click_at(&mut harness, button);
+            let first = sent(&mut harness);
+            assert_eq!(first.len(), 1, "{label}");
+            if engine_is_quick {
+                let view = &mut harness.state_mut().view;
+                match first[0] {
+                    Command::Play(source) => view.source = source,
+                    _ => view.measuring = None,
+                }
+                view.handled += 1;
+            }
+            click_at(&mut harness, button);
+            click_at(&mut harness, button);
+            assert!(sent(&mut harness).is_empty(), "{label}, and then something else at once");
+            // Whoever presses again later means it.
+            harness.run_steps(12);
+            click_at(&mut harness, button);
+            assert_eq!(sent(&mut harness).len(), 1, "after {label}");
+        }
+    }
+}
+
+#[test]
+fn a_double_click_on_a_speaker_counts_once() {
+    for on in [true, false] {
+        let mut view = playing(&["JBL", "Bose"]);
+        if !on {
+            view.speakers = ["JBL", "Bose"].map(|name| speaker(name, false, State::Off, Timing::Unknown)).to_vec();
+        }
+        let mut harness = show_with(WINDOW, 0.05, view);
+        let keys = ["JBL", "Bose"].map(|name| control(&harness, &format!("Play on {name}")).rect().center());
+        (0..3).for_each(|_| click_at(&mut harness, keys[0]));
+        assert!(matches!(sent(&mut harness)[..], [Command::Change(_, Change::Enabled(now))] if now != on));
+        // Two speakers can be switched one right after the other.
+        click_at(&mut harness, keys[1]);
+        assert_eq!(sent(&mut harness).len(), 1);
+        harness.run_steps(12);
+        click_at(&mut harness, keys[0]);
+        assert_eq!(sent(&mut harness).len(), 1, "later it is meant");
+    }
+}
+
+#[test]
+fn a_double_click_does_not_reach_the_speaker_that_moves_under_it() {
+    let mut view = playing(&["JBL", "Bose", "Sony", "Marshall"]);
+    (view.speakers[3].state, view.speakers[3].timing) = (State::Away, Timing::Unknown);
+    let mut harness = show_with(WINDOW, 0.05, view);
+    let key = |harness: &Shown, name: &str| control(harness, &format!("Play on {name}")).rect();
+    let at = pos2(key(&harness, "Marshall").left() + 20.0, key(&harness, "Marshall").center().y);
+    click_at(&mut harness, at);
+    assert_eq!(sent(&mut harness).len(), 1);
+    // It was not connected, so turned off it is not shown any more, and the others share its room.
+    let view = &mut harness.state_mut().view;
+    view.speakers.pop();
+    view.handled = 1;
+    harness.step();
+    assert!(key(&harness, "Sony").contains(at), "{:?}", key(&harness, "Sony"));
+    click_at(&mut harness, at);
+    assert!(sent(&mut harness).is_empty(), "a speaker that plays was turned off");
+    harness.run_steps(12);
+    // With the keyboard there is no place, and each speaker counts.
+    press_key(&mut harness, "Play on Sony");
+    press_key(&mut harness, "Play on Bose");
+    assert_eq!(sent(&mut harness).len(), 2);
+}
+
+#[test]
+fn the_big_button_shows_what_was_asked_for_until_the_engine_has_done_it() {
+    let mut harness = show(View { source: None, ..playing(&["JBL"]) });
+    press(&mut harness, "Start");
+    // However long it takes.
+    std::thread::sleep(Duration::from_millis(350));
+    harness.run_steps(8);
+    assert!(says(&harness, "Stop") && says(&harness, "Starting"));
+    let view = &mut harness.state_mut().view;
+    (view.source, view.handled) = (Some(Source::Computer), 1);
+    harness.run_steps(2);
+    assert!(says(&harness, "Playing on 1 speaker"));
+    press(&mut harness, "Stop");
+    std::thread::sleep(Duration::from_millis(350));
+    harness.run_steps(8);
+    // It still plays, so that is not said to be over yet.
+    assert!(says(&harness, "Start") && says(&harness, "Stopping"));
+    harness.state_mut().view.handled = 2;
+    harness.run_steps(2);
+    assert!(says(&harness, "Stop"), "the engine has the last word");
+}
+
+#[test]
+fn everything_that_was_asked_for_is_shown_and_not_only_the_last() {
+    let measuring = Some(("Listening to each speaker. Keep quiet".to_owned(), 0.4));
+    let mut harness = show(View { measuring, ..playing(&["JBL", "Bose"]) });
+    press(&mut harness, "Cancel");
+    press(&mut harness, "Stop");
+    assert!(says(&harness, "Start") && !says(&harness, "Lining up"));
+    let view = &mut harness.state_mut().view;
+    (view.measuring, view.handled) = (None, 1);
+    harness.run_steps(2);
+    assert!(says(&harness, "Start"), "Stop is still to come");
+    let view = &mut harness.state_mut().view;
+    (view.source, view.handled) = (None, 2);
+    harness.run_steps(2);
+    assert!(says(&harness, "Ready to play"));
+}
+
+#[test]
+fn a_speaker_is_shown_as_it_will_be_while_the_engine_is_busy() {
+    let mut view = playing(&["JBL", "Bose"]);
+    view.speakers[1] = speaker("Bose", false, State::Off, Timing::Unknown);
+    let mut harness = show(view);
+    press(&mut harness, "Play on Bose");
+    assert!(says(&harness, "Connecting") && !says(&harness, "Off"), "the key says On");
+    press(&mut harness, "Play on Bose");
+    press(&mut harness, "Play on JBL");
+    assert!(says(&harness, "Off") && !says(&harness, "Lined up"));
+    assert!(!says(&harness, "Playing on 1 speaker"));
+}
+
+#[test]
+fn a_key_that_is_held_down_counts_once() {
+    let held = |harness: &mut Shown, key: Key| {
+        for repeat in [false, true, true, true] {
+            let modifiers = Modifiers::NONE;
+            harness.event(Event::Key { key, physical_key: None, pressed: true, repeat, modifiers });
+            harness.run_steps(3);
+        }
+        let modifiers = Modifiers::NONE;
+        harness.event(Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers });
+        harness.run_steps(3);
+    };
+    for key in [Key::Space, Key::Enter] {
+        for label in ["Play on JBL", "Stop", "Settings"] {
+            let mut harness = show(playing(&["JBL", "Bose"]));
+            control(&harness, label).focus();
+            harness.run_steps(2);
+            held(&mut harness, key);
+            let count = if label == "Settings" { 0 } else { 1 };
+            assert_eq!(sent(&mut harness).len(), count, "{key:?} on {label}");
+            assert_eq!(says(&harness, "Close settings"), label == "Settings");
+        }
+    }
+    // An arrow goes on for as long as it is held.
+    let mut harness = show(playing(&["JBL", "Bose"]));
+    control(&harness, "JBL volume").focus();
+    harness.run_steps(2);
+    held(&mut harness, Key::ArrowDown);
+    assert_eq!(sent(&mut harness).len(), 4);
 }
 
 #[test]
@@ -403,6 +577,38 @@ fn the_next_step_is_the_right_one() {
     assert_eq!(words::next(&view, true), Some(Next::LineUp), "the tick is blue already");
     view.source = Some(Source::Computer);
     assert_eq!(words::next(&view, false), None);
+}
+
+#[test]
+fn speakers_that_may_not_stay_together_are_not_called_together() {
+    let doubt = "Both speakers are lined up for now. Their timing still changes.";
+    let mut view = playing(&["JBL", "Bose"]);
+    assert_eq!(words::headline(&view, false).1, "All together");
+    view.speakers.iter_mut().for_each(|s| s.timing = Timing::ForNow);
+    view.notice = Some(Notice::new(doubt, true, false));
+    assert_eq!(words::headline(&view, false).1, "Lined up for now");
+    assert_eq!(words::headline(&view, false).2, Tone::Look);
+    assert_eq!(words::hint(&view, false), (doubt, Tone::Look));
+    // They can be played all the same, and that is the next step.
+    assert!(words::lost(&view).is_empty());
+    view.source = None;
+    assert_eq!(words::next(&view, false), Some(Next::Start));
+}
+
+#[test]
+fn a_single_speaker_has_nobody_to_be_out_of_step_with() {
+    for timing in [Timing::ForNow, Timing::NotHeard, Timing::Unsteady, Timing::Unknown] {
+        // The other one is turned off, or left out.
+        let mut off = playing(&["JBL", "Bose"]);
+        off.speakers[0].timing = timing;
+        let mut left_out = off.clone();
+        (off.speakers[1].settings.enabled, off.speakers[1].state) = (false, State::Off);
+        left_out.speakers[1].settings.line_up = false;
+        for view in [off, left_out] {
+            assert_eq!(status(&view.speakers[0], &view), ("On", Tone::Plain), "{timing:?}");
+            assert_eq!(words::headline(&view, false).2, Tone::Plain, "{timing:?}");
+        }
+    }
 }
 
 #[test]
@@ -615,6 +821,78 @@ fn a_fader_follows_the_mouse_and_the_wheel() {
 }
 
 #[test]
+fn fingers_on_a_touchpad_move_the_page_and_no_fader() {
+    use MouseWheelSource::{Momentum, Trackpad, Unknown, Wheel};
+    use MouseWheelUnit::{Line, Point};
+    // X11 tells touchpads and wheels apart only in that fingers do not move by whole lines.
+    let touchpads = [(Point, Trackpad, 60.0), (Point, Momentum, 60.0), (Point, Unknown, 60.0), (Line, Unknown, 1.37)];
+    for (unit, source, by) in touchpads {
+        let mut view = playing(&["JBL", "Bose"]);
+        view.speakers.iter_mut().for_each(|s| s.settings.volume = 0.5);
+        let mut harness = show_with([420.0, 500.0], 0.05, view);
+        let fader = |harness: &Shown| harness.get_by_label("JBL volume").rect();
+        // Far enough down to see the fader.
+        roll(&mut harness, pos2(20.0, 300.0), -6.0);
+        harness.run_steps(20);
+        let window = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 500.0));
+        let (before, at) = (fader(&harness).top(), fader(&harness).intersect(window).center());
+        assert!(fader(&harness).contains(at) && window.contains(at));
+        scroll(&mut harness, at, unit, source, vec2(0.0, by));
+        harness.run_steps(20);
+        assert!(sent(&mut harness).is_empty(), "{unit:?} from {source:?} changed a volume");
+        assert!(fader(&harness).top() > before + 20.0, "{unit:?} from {source:?} did not move the page");
+    }
+    // The wheel of a mouse is meant for the fader below it.
+    for source in [Unknown, Wheel] {
+        let mut harness = show_with(WINDOW, 0.05, playing(&["JBL", "Bose"]));
+        let fader = harness.get_by_label("JBL volume").rect().center();
+        scroll(&mut harness, fader, Line, source, vec2(0.0, -1.0));
+        assert_eq!(sent(&mut harness).len(), 1, "{source:?}");
+    }
+}
+
+/// What the volume of the first speaker is changed to from 50 % by these turns of a wheel.
+fn turned(harness: &mut Shown, turns: &[f32]) -> Vec<i32> {
+    let fader = harness.get_by_label("JBL volume").rect().center();
+    turns.iter().for_each(|by| roll(harness, fader, *by));
+    let volume = |c| if let Command::Change(_, Change::Volume(v)) = c { (v * 100.0).round() as i32 } else { panic!() };
+    sent(harness).into_iter().map(volume).collect()
+}
+
+#[test]
+fn a_fine_wheel_moves_a_fader_as_far_as_a_coarse_one() {
+    let mut view = playing(&["JBL", "Bose"]);
+    view.speakers[0].settings.volume = 0.5;
+    // As X11 divides a notch into 120 parts, and mice report some of them at a time.
+    for parts in [vec![0.125; 8], vec![15.0 / 120.0; 8], vec![(1.0_f64 / 120.0) as f32; 121], vec![40.0 / 120.0; 3]] {
+        let mut harness = show_with(WINDOW, 0.05, view.clone());
+        assert_eq!(turned(&mut harness, &parts), [52], "{} parts", parts.len());
+    }
+}
+
+#[test]
+fn a_wheel_the_system_turns_round_is_turned_back() {
+    let mut view = playing(&["JBL", "Bose"]);
+    view.speakers[0].settings.volume = 0.5;
+    let mut harness = show_with(WINDOW, 0.05, view);
+    harness.state_mut().panel.wheel_is_turned_round = Some(|| true);
+    assert_eq!(turned(&mut harness, &[-1.0]), [52], "it was turned up");
+    harness.state_mut().panel.edits.clear();
+    assert_eq!(turned(&mut harness, &[1.0]), [48]);
+}
+
+#[test]
+fn speakers_that_do_not_fit_are_scrolled_over_their_faders_too() {
+    let names = ["JBL", "Bose", "Sony", "Marshall", "Xiaomi", "Beoplay", "Harman"];
+    let mut harness = show_with(WINDOW, 0.05, playing(&names));
+    let fader = harness.get_by_label("Bose volume").rect();
+    scroll(&mut harness, fader.center(), MouseWheelUnit::Point, MouseWheelSource::Unknown, vec2(-90.0, 0.0));
+    harness.run_steps(20);
+    assert!(harness.get_by_label("Bose volume").rect().left() < fader.left() - 50.0);
+    assert!(sent(&mut harness).is_empty());
+}
+
+#[test]
 fn scrolling_past_a_fader_does_not_change_it() {
     let mut harness = show_with([420.0, 500.0], 0.05, playing(&["JBL", "Bose"]));
     let on_fader = |harness: &Shown| {
@@ -646,9 +924,24 @@ fn a_change_is_shown_until_the_engine_has_caught_up() {
     assert!(is_on(&harness));
     press(&mut harness, "Play on JBL");
     assert!(!is_on(&harness), "the engine still says it is on");
-    std::thread::sleep(Duration::from_millis(310));
+    // Opening or closing a speaker can keep it busy for seconds.
+    std::thread::sleep(Duration::from_millis(350));
+    harness.run_steps(8);
+    assert!(!is_on(&harness), "the engine has not got to it yet");
+    harness.state_mut().view.handled = 1;
     harness.run_steps(2);
     assert!(is_on(&harness), "the engine has the last word");
+}
+
+#[test]
+fn a_setting_is_not_undone_by_the_next_one_while_the_engine_is_busy() {
+    let mut harness = show(View::default());
+    press(&mut harness, "Settings");
+    press(&mut harness, "Animations");
+    std::thread::sleep(Duration::from_millis(350));
+    press(&mut harness, "Check volumes before lining up");
+    let Some(Command::Prefer(last)) = sent(&mut harness).pop() else { panic!() };
+    assert!(!last.animations && !last.check_volume);
 }
 
 #[test]

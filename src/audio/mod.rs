@@ -21,6 +21,13 @@ pub mod slots;
 pub use platform::streams_elsewhere;
 pub use platform::{Stream, System, play, record};
 
+/// Said when the sound system hangs. Whoever hears it had better not ask again at once.
+pub const NO_ANSWER: &str = "The sound server does not answer";
+
+pub fn unanswered(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.to_string() == NO_ANSWER)
+}
+
 /// A device's own volume, which its buttons and the system's sound settings change too.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Volume {

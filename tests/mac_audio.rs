@@ -112,18 +112,30 @@ fn the_volume_slider_moves_the_devices_own() {
     wait_for("sound to be back", 3.0, || near(1.0)(own()));
 }
 
+/// Syncly always has a speaker open before it captures.
+fn a_quiet_speaker() -> audio::Stream {
+    let quiet = |_| Box::new(|block: &mut [f32], _| block.fill(0.0)) as audio::Render;
+    let speaker = audio::play(OUTPUTS[1], quiet, Arc::new(AtomicBool::new(false))).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    speaker
+}
+
 /// The terminal needs permission: System Settings, Privacy & Security, Screen & System Audio
 /// Recording.
 #[test]
 #[ignore = "needs a sound output; see the top of this file"]
 fn other_apps_are_captured() {
+    let _speaker = a_quiet_speaker();
+    // A Mac changes its output whenever a speaker comes or goes, and then the capture begins afresh. The last one may
+    // still be there, as here, or macOS may not be done with removing it.
+    let mut last = None;
+    for i in 0..6 {
+        let next = Capture::start(Arc::new(Shared::new()), Link::default());
+        last = Some(next.unwrap_or_else(|e| panic!("could not begin afresh, time {i}: {e:#}")));
+    }
+    drop(last);
     let shared = Arc::new(Shared::new());
     let link = Link::default();
-    let failed = Arc::new(AtomicBool::new(false));
-    // Syncly always has a speaker open before it captures.
-    let quiet = |_| Box::new(|block: &mut [f32], _| block.fill(0.0)) as audio::Render;
-    let _speaker = audio::play(OUTPUTS[1], quiet, failed).unwrap();
-    std::thread::sleep(Duration::from_millis(500));
     let capture = Capture::start(shared.clone(), link.clone()).unwrap();
     let mut player = Process::new("afplay").arg("/System/Library/Sounds/Submarine.aiff").spawn().unwrap();
     let mut peak = 0.0f32;

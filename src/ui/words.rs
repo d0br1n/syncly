@@ -41,7 +41,7 @@ pub fn several(view: &View) -> bool {
 
 /// The speakers that are not in time with the others.
 pub fn lost(view: &View) -> Vec<&SpeakerView> {
-    if several(view) { to_line_up(view).filter(|s| s.timing != Timing::Measured).collect() } else { vec![] }
+    if several(view) { to_line_up(view).filter(|s| !s.timing.lined_up()).collect() } else { vec![] }
 }
 
 /// Those that will not find their place by themselves.
@@ -69,6 +69,9 @@ pub fn status(speaker: &SpeakerView, view: &View) -> (&'static str, Tone) {
         (State::Ready, _) if view.measuring.is_some() => ("Lining up", Plain),
         (State::Ready, _) if too_quiet(speaker, view) => ("Too quiet to line up", Look),
         (State::Ready, Timing::Measured) => ("Lined up", Fine),
+        // Alone it has nobody to be out of step with.
+        (State::Ready, Timing::ForNow | Timing::NotHeard | Timing::Unsteady) if !several(view) => ("On", Plain),
+        (State::Ready, Timing::ForNow) => ("Lined up for now", Look),
         (State::Ready, Timing::NotHeard) => ("Not heard by the microphone", Look),
         (State::Ready, Timing::Unsteady) => ("Timing kept changing", Look),
         (State::Ready, Timing::Unknown) if speaker.finding && view.source.is_some() => ("Finding its place", Plain),
@@ -133,6 +136,9 @@ fn while_playing(view: &View) -> (String, Tone) {
     }
     let lost = lost(view);
     match &lost[..] {
+        [] if several(view) && to_line_up(view).any(|s| s.timing == Timing::ForNow) => {
+            ("Lined up for now".to_owned(), Look)
+        }
         // What the microphone notices meanwhile is said where that is switched on.
         [] if several(view) && view.live.as_ref().is_none_or(|(_, how)| *how == Together::Fine) => {
             ("All together".to_owned(), Fine)

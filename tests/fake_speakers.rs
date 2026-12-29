@@ -7,8 +7,8 @@
 #![cfg(target_os = "linux")]
 
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,6 +17,10 @@ use syncly::config::{Change, Preferences};
 use syncly::engine::{Command as Tell, Engine, Options, Source, State, Timing, View};
 use syncly::resample::StreamResampler;
 use syncly::{audio, clock};
+
+#[path = "common/sound_server.rs"]
+mod sound_server;
+use sound_server::{Server, add_sink, pactl, wait_for};
 
 /// (sink name, name on screen, sample rate, lag in ms that nothing reports)
 ///
@@ -30,78 +34,6 @@ const SPEAKERS: [(&str, &str, u32, f64); 3] = [
 
 /// How much later than that each speaker has become by itself, in ms.
 static SLIPPED: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
-
-struct Server {
-    process: Child,
-    dir: PathBuf,
-}
-
-impl Server {
-    fn start() -> Self {
-        use std::os::unix::process::CommandExt;
-        let pipewire = std::env::var("SYNCLY_TEST_SERVER").is_ok_and(|s| s == "pipewire");
-        let dir = std::env::temp_dir().join(format!("syncly-sound-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("pulse")).unwrap();
-        let socket = dir.join("pulse/native");
-        // Safety: nothing else runs in this process yet.
-        unsafe {
-            std::env::set_var("PULSE_SERVER", format!("unix:{}", socket.display()));
-            std::env::set_var("PULSE_RUNTIME_PATH", dir.join("pulse"));
-            // The Bluetooth of whoever runs this is not to be touched.
-            std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", format!("unix:path={}", dir.join("no-bus").display()));
-        }
-        let mut command = if pipewire {
-            let mut c = Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/pipewire.sh"));
-            c.arg(&dir);
-            c
-        } else {
-            let mut c = Command::new("pulseaudio");
-            c.args(["-n", "--daemonize=no", "--use-pid-file=no", "--exit-idle-time=-1", "--log-level=error", "-L"]);
-            c.arg(format!("module-native-protocol-unix auth-anonymous=1 socket={}", socket.display()));
-            c
-        };
-        // In its own group, so everything it starts can be stopped together.
-        let process = command.process_group(0).stderr(Stdio::null()).spawn().expect("a sound server is installed");
-        wait_for("the sound server", 10.0, || socket.exists() && pactl(&["info"]).is_some());
-        // PipeWire answers a little before its session manager is ready to change defaults.
-        std::thread::sleep(Duration::from_secs(if pipewire { 2 } else { 0 }));
-        Self { process, dir }
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = Command::new("kill").args(["--", &format!("-{}", self.process.id())]).status();
-        let _ = self.process.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn pactl(args: &[&str]) -> Option<String> {
-    let out = Command::new("pactl").args(args).stderr(Stdio::null()).output().unwrap();
-    out.status.success().then(|| String::from_utf8(out.stdout).unwrap().trim().to_owned())
-}
-
-fn add_sink(name: &str, label: &str, rate: u32) {
-    let ok = pactl(&[
-        "load-module",
-        "module-null-sink",
-        &format!("sink_name={name}"),
-        &format!("rate={rate}"),
-        // Without this they deliver sound in lumps of up to two seconds, unlike any real speaker.
-        "norewinds=1",
-        &format!("sink_properties='device.description=\"{label}\"'"),
-    ]);
-    assert!(ok.is_some(), "could not add {name}");
-}
-
-fn wait_for(what: &str, seconds: f64, mut done: impl FnMut() -> bool) {
-    let start = Instant::now();
-    while !done() {
-        assert!(start.elapsed().as_secs_f64() < seconds, "gave up waiting for {what}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
 
 /// What has come out of one speaker, on a common sample count since the program started.
 #[derive(Default)]
@@ -482,7 +414,7 @@ fn refuses_to_measure_what_cannot_be_heard(engine: &Engine) {
     pactl(&["set-sink-mute", sink, "0"]).unwrap();
     pactl(&["set-sink-volume", sink, "10%"]).unwrap();
     wait_for("the slider to follow", 3.0, || shown(10.0, false));
-    assert_eq!(refusal(), format!("{name} is turned down to 10 %. Turn it up, then line up again"));
+    assert_eq!(refusal(), format!("{name} is turned down too far for the microphone. Turn it up, then line up again"));
     engine.send(Tell::Change(sink.into(), Change::Volume(1.0)));
     wait_for("the complaint to be withdrawn", 1.0, || engine.view().notice.is_none());
 }
@@ -491,7 +423,7 @@ fn refuses_to_measure_what_cannot_be_heard(engine: &Engine) {
 #[ignore = "needs pulseaudio; see the top of this file"]
 fn mixed_brands_play_together() {
     env_logger::init();
-    let server = Server::start();
+    let server = Server::start("speakers");
     add_sink("laptop", "Laptop speakers", 48_000);
     for (sink, label, rate, _) in SPEAKERS {
         add_sink(sink, label, rate);

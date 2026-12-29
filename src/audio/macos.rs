@@ -65,6 +65,11 @@ impl System {
         Some(self.0.default_input_device()?.id().ok()?.id().to_owned())
     }
 
+    /// A Mac's volume keys act on its own output, not on what is captured.
+    pub fn computers_volume(&self) -> Option<Volume> {
+        None
+    }
+
     fn device(&self, id: &str) -> Result<cpal::Device> {
         self.0.device_by_id(&cpal::DeviceId::new(self.0.id(), id)).context("The device has gone away")
     }
@@ -170,7 +175,15 @@ fn is_bluetooth(id: &str) -> bool {
 }
 
 /// Runs until dropped.
-pub struct Stream(#[allow(dead_code, reason = "held to keep it running")] cpal::Stream);
+pub struct Stream(#[allow(dead_code, reason = "held to keep it running")] Option<cpal::Stream>);
+
+#[cfg(test)]
+impl Stream {
+    /// Stands in for one in tests.
+    pub fn silent() -> Self {
+        Self(None)
+    }
+}
 
 fn on_error(failed: Arc<AtomicBool>) -> impl FnMut(cpal::Error) + Send + 'static {
     move |error| match error.kind() {
@@ -214,7 +227,7 @@ pub fn play(id: &str, start: impl FnOnce(f64) -> Render, failed: Arc<AtomicBool>
         )
         .context("The speaker could not be opened")?;
     stream.play()?;
-    Ok(Stream(stream))
+    Ok(Stream(Some(stream)))
 }
 
 /// Record from a microphone. `start` gets the sample rate and returns what receives the blocks.
@@ -237,7 +250,7 @@ pub fn record(id: &str, start: impl FnOnce(f64) -> Receive, failed: Arc<AtomicBo
         )
         .context("The microphone could not be opened")?;
     stream.play()?;
-    Ok(Stream(stream))
+    Ok(Stream(Some(stream)))
 }
 
 #[cfg(test)]

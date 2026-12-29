@@ -26,6 +26,11 @@ use crate::ring::RATE;
 const TICK: Duration = Duration::from_millis(50);
 const SCAN_SECONDS: f64 = 1.0;
 const RETRY_SECONDS: f64 = 5.0;
+/// The computer's sound is tried again sooner at first, and after this many failures the user is told.
+const LONGEST_RETRY_SECONDS: f64 = 5.0;
+const TELL_AFTER: u32 = 3;
+/// If it has never worked since Start was pressed, it is given up after this many.
+const FIRST_FAILURES: u32 = 6;
 /// Room between the source and the speakers for capture blocks and scheduling hiccups.
 const MARGIN_SECONDS: f64 = 0.06;
 const MAX_HEADROOM_SECONDS: f64 = 2.0;
@@ -78,6 +83,7 @@ pub enum Source {
     Beat,
 }
 
+#[derive(Clone, Debug)]
 pub enum Command {
     /// Change a setting of the speaker with this id.
     Change(String, Change),
@@ -104,8 +110,17 @@ pub enum Timing {
     /// Not measured since the speaker connected. Bluetooth lag changes with every connection.
     Unknown,
     Measured,
+    /// Measured and lined up, but with some doubt whether it stays so.
+    ForNow,
     NotHeard,
     Unsteady,
+}
+
+impl Timing {
+    /// Its place among the others is known.
+    pub fn lined_up(self) -> bool {
+        matches!(self, Self::Measured | Self::ForNow)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -147,10 +162,7 @@ impl Notice {
 /// Decides when a notice has stopped being true.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum About {
-    SoundSystem,
     LinedUp,
-    /// They are lined up, but still changed their timing.
-    Unsettled,
     /// A speaker that is muted or turned down too far to be measured.
     TooQuiet,
     Other,
@@ -172,6 +184,8 @@ pub struct View {
     pub preferences: Preferences,
     /// How keeping the speakers together goes.
     pub live: Option<(String, Together)>,
+    /// How many commands had been carried out when this was written.
+    pub handled: u64,
 }
 
 /// Whether the speakers are kept together.
@@ -207,13 +221,15 @@ pub struct Engine {
 impl Engine {
     pub fn start(options: Options) -> Self {
         let (commands, inbox) = mpsc::channel();
-        let view = Arc::new(Mutex::new(View::default()));
+        // The window shows and sends these from the first moment on, while the engine is still looking for speakers.
+        let config = Config::load(&options.config_path);
+        let view = Arc::new(Mutex::new(View { preferences: config.preferences, ..View::default() }));
         let published = view.clone();
         let thread = std::thread::Builder::new()
             .name("engine".into())
             .spawn(move || {
                 capture::repair();
-                Worker::new(options, published).run(&inbox);
+                Worker::new(options, config, published).run(&inbox);
             })
             .expect("a thread can be started");
         Self { commands, view, thread: Some(thread) }
@@ -253,6 +269,57 @@ impl Latency {
         }
         *self = Self { seconds: measured, longer_since: None };
     }
+}
+
+/// Finds out how far everything has to be pushed back, because sound can only be played once it has been captured.
+struct Room {
+    /// Since when sound has been arriving without interruption.
+    flowing_since: f64,
+    starved_at: f64,
+    /// Headroom beyond what is needed otherwise, because sound arrives late.
+    spare: f64,
+}
+
+impl Room {
+    fn new(now: f64) -> Self {
+        Self { flowing_since: now, starved_at: f64::NEG_INFINITY, spare: 0.0 }
+    }
+
+    /// The headroom there should be from now on. All in seconds: `known` is what the speakers are known to need,
+    /// `lateness` is how far behind the source is, and `starved` how much sound an output was short of.
+    ///
+    /// Outputs that keep asking for sound earlier than it arrives push everything back by what was missing. A single
+    /// hiccup or a pause does not count, because the delay this adds stays until the source is started again.
+    fn update(&mut self, now: f64, current: f64, known: f64, lateness: f64, starved: f64) -> f64 {
+        let needed = |spare: f64| (known + spare).clamp(0.1, MAX_HEADROOM_SECONDS);
+        // What the speakers were not even given room for says nothing about whether sound arrives.
+        let no_room = (needed(self.spare) - current).max(0.0);
+        if lateness > IDLE_SECONDS || starved - no_room > IDLE_SECONDS {
+            self.flowing_since = now;
+            return current;
+        }
+        if now - self.flowing_since < 1.0 {
+            return current;
+        }
+        let mut wanted = current.max(needed(self.spare));
+        if starved > 0.0 {
+            if (0.2..STARVING_SECONDS).contains(&(now - self.starved_at)) {
+                wanted = wanted.max(current + starved + 0.01);
+                self.spare += (wanted - needed(self.spare)).max(0.0);
+            }
+            self.starved_at = now;
+        }
+        wanted.min(MAX_HEADROOM_SECONDS)
+    }
+}
+
+/// Why a line-up may not hold.
+#[derive(Clone, Debug, PartialEq)]
+struct Doubt {
+    why: &'static str,
+    /// Those that the microphone did not hear any more at the end, by their place in the line-up. That is said first,
+    /// as long as they are there.
+    unheard: Vec<usize>,
 }
 
 /// A line-up that worked, and what the speakers were like then.
@@ -326,6 +393,8 @@ struct Measuring {
 struct Worker {
     options: Options,
     published: Arc<Mutex<View>>,
+    /// Commands so far.
+    handled: u64,
     system: Option<System>,
     shared: Arc<Shared>,
     link: Link,
@@ -343,16 +412,19 @@ struct Worker {
     next_turn: f64,
     wanted: Option<Source>,
     playing: Option<Playing>,
-    /// Since when sound has been arriving without interruption.
-    flowing_since: f64,
-    starved_at: f64,
-    /// Headroom beyond what is needed otherwise, because sound arrives late.
-    spare: f64,
+    room: Room,
     /// When there was last something to hear in the music.
     sound_at: f64,
     retry_playing_at: f64,
+    /// The computer's sound has been taken over since Start was pressed, and how often that failed since.
+    captured: bool,
+    failures: u32,
+    /// What the computer's volume keys have set since Start was pressed.
+    computers_volume: Option<Volume>,
     measuring: Option<Measuring>,
     lineup: Option<LinedUp>,
+    /// Why the last line-up may not hold, for as long as a speaker is lined up only `ForNow`.
+    doubt: Option<(Doubt, Vec<String>)>,
     /// Where each connection was when it was last followed, see `Whereabouts`.
     whereabouts: BTreeMap<usize, Option<f64>>,
     common_ms: f64,
@@ -360,16 +432,25 @@ struct Worker {
     follow_again_at: f64,
     /// The last speaker that was put back, by how much, and when.
     put_back: Option<(String, f64, f64)>,
+    /// The last piece of news. What lasts is kept apart from it, see `to_say`.
     notice: Option<Notice>,
+    /// What is wrong with the sound system.
+    trouble: Option<String>,
+    /// The sound server did not answer lately. Asking it again takes long, so that is only done once in a while.
+    no_answer: bool,
+    /// Why the computer's sound is not there, while that is being tried.
+    lost: Option<String>,
+    /// Why the music stopped although nobody pressed Stop, and whether that is a problem.
+    stopped: Option<(String, bool)>,
     next_scan: f64,
 }
 
 impl Worker {
-    fn new(options: Options, published: Arc<Mutex<View>>) -> Self {
-        let config = Config::load(&options.config_path);
+    fn new(options: Options, config: Config, published: Arc<Mutex<View>>) -> Self {
         Self {
             options,
             published,
+            handled: 0,
             system: None,
             shared: Arc::new(Shared::new()),
             link: Link::default(),
@@ -385,45 +466,45 @@ impl Worker {
             next_turn: 0.0,
             wanted: None,
             playing: None,
-            flowing_since: 0.0,
-            starved_at: f64::NEG_INFINITY,
-            spare: 0.0,
+            room: Room::new(0.0),
             sound_at: f64::NEG_INFINITY,
             retry_playing_at: 0.0,
+            captured: false,
+            failures: 0,
+            computers_volume: None,
             measuring: None,
             lineup: None,
+            doubt: None,
             whereabouts: BTreeMap::new(),
             common_ms: 0.0,
             following: None,
             follow_again_at: 0.0,
             put_back: None,
             notice: None,
+            trouble: None,
+            no_answer: false,
+            lost: None,
+            stopped: None,
             next_scan: 0.0,
         }
     }
 
     fn run(&mut self, inbox: &mpsc::Receiver<Command>) {
-        loop {
-            match inbox.recv_timeout(TICK) {
-                Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected) => break,
-                Ok(command) => self.handle(command),
-                Err(RecvTimeoutError::Timeout) => {}
-            }
+        while self.carry_out(inbox) {
             if now() >= self.next_scan {
-                match self.scan() {
-                    Ok(()) => self.withdraw_notice(About::SoundSystem),
-                    Err(e) => {
-                        self.notice = Some(Notice { text: format!("{e:#}"), problem: true, about: About::SoundSystem });
+                let result = self.scan();
+                self.scanned(result);
+                self.save();
+                if self.trouble.is_none() {
+                    self.check_capture();
+                    if self.playing.is_none() {
+                        capture::finish();
                     }
                 }
-                self.save();
-                self.check_capture();
                 self.next_scan = now() + SCAN_SECONDS;
             }
             self.turn_volumes();
-            if self.too_quiet().is_none() {
-                self.withdraw_notice(About::TooQuiet);
-            }
+            self.update_too_quiet();
             self.update_speakers();
             self.update_starting();
             self.update_source();
@@ -439,7 +520,35 @@ impl Worker {
         self.save();
     }
 
+    /// Carries out what has been asked for, or waits a moment if nothing has. Returns whether to go on.
+    ///
+    /// Dragging a fader gives dozens of commands. They are taken together, because one pass can take seconds when the
+    /// sound system is slow, and Stop comes after them. Others need the rest of a pass before the next.
+    fn carry_out(&mut self, inbox: &mpsc::Receiver<Command>) -> bool {
+        let mut next = inbox.recv_timeout(TICK);
+        loop {
+            match next {
+                Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected) => return false,
+                Err(RecvTimeoutError::Timeout) => return true,
+                Ok(command) => {
+                    let quick = matches!(command, Command::Change(_, change) if !matches!(change, Change::Enabled(_)));
+                    self.handle(command);
+                    if !quick {
+                        return true;
+                    }
+                }
+            }
+            next = inbox.recv_timeout(Duration::ZERO);
+        }
+    }
+
+    fn scanned(&mut self, result: Result<()>) {
+        self.no_answer = result.as_ref().is_err_and(audio::unanswered);
+        self.trouble = result.err().map(|e| format!("{e:#}"));
+    }
+
     fn handle(&mut self, command: Command) {
+        self.handled += 1;
         match command {
             Command::Change(id, change) => {
                 self.refused.remove(&id);
@@ -471,10 +580,11 @@ impl Worker {
                 self.wanted = source;
                 self.stop_playing();
                 self.retry_playing_at = 0.0;
-                self.notice = None;
+                (self.captured, self.failures, self.computers_volume) = (false, 0, None);
+                (self.notice, self.lost, self.stopped) = (None, None, None);
             }
             Command::Measure => {
-                self.notice = None;
+                (self.notice, self.stopped) = (None, None);
                 if let Err(e) = self.start_measuring() {
                     self.complain(e);
                 }
@@ -529,6 +639,9 @@ impl Worker {
         self.found = system.speakers()?;
         self.microphones = system.microphones()?;
         self.default_microphone = system.default_microphone();
+        if let Some(volume) = system.computers_volume().filter(|_| matches!(self.playing, Some(Playing::Computer(_)))) {
+            self.computers_volume = Some(volume);
+        }
         for speaker in &mut self.found {
             if let Some(turned) = self.turned.get(&speaker.id) {
                 speaker.volume = Some(turned.clone());
@@ -573,11 +686,19 @@ impl Worker {
 
     /// Pass on the latest position of each volume slider that was moved.
     fn turn_volumes(&mut self) {
-        let Some(system) = self.system.as_ref().filter(|_| now() >= self.next_turn) else { return };
-        for (id, volume) in std::mem::take(&mut self.turned) {
+        if now() < self.next_turn {
+            return;
+        }
+        while let Some(system) = self.system.as_ref().filter(|_| !self.no_answer)
+            && let Some((id, volume)) = self.turned.pop_first()
+        {
             self.next_turn = now() + TURN_SECONDS;
             if let Err(e) = system.set_volume(&id, &volume) {
                 log::warn!("could not change the volume of {id}: {e:#}");
+                if audio::unanswered(&e) {
+                    self.no_answer = true;
+                    self.turned.insert(id, volume);
+                }
             }
         }
     }
@@ -597,10 +718,23 @@ impl Worker {
                 let how = if own_volume { "Move its volume slider" } else { "Unmute it in the sound settings" };
                 return Some(format!("{} is muted. {how}, then line up again", speaker.name));
             }
-            let percent = volume.level * 100.0;
-            (volume.level < INAUDIBLE)
-                .then(|| format!("{} is turned down to {percent:.0} %. Turn it up, then line up again", speaker.name))
+            // Without the number, which is below the fader, because this would change all the time while it is dragged.
+            (volume.level < INAUDIBLE).then(|| {
+                format!("{} is turned down too far for the microphone. Turn it up, then line up again", speaker.name)
+            })
         })
+    }
+
+    /// Whoever has put one speaker right is told about the next.
+    fn update_too_quiet(&mut self) {
+        match self.too_quiet() {
+            None => self.withdraw_notice(About::TooQuiet),
+            Some(text) => {
+                if let Some(notice) = self.notice.as_mut().filter(|n| n.about == About::TooQuiet) {
+                    notice.text = text;
+                }
+            }
+        }
     }
 
     /// Open what should be playing, close what should not, and pass on settings.
@@ -623,12 +757,13 @@ impl Worker {
         });
         if self.open.len() < before {
             self.withdraw_notice(About::LinedUp);
-            self.withdraw_notice(About::Unsettled);
         }
         for speaker in &self.found {
             let id = &speaker.id;
             let Some(settings) = self.config.speakers.get(id).filter(|s| s.enabled) else { continue };
-            if !self.open.contains_key(id) && self.refused.get(id).is_none_or(|(_, retry)| now() >= *retry) {
+            let may_open = speaker.direct || !self.no_answer;
+            let due = self.refused.get(id).is_none_or(|(_, retry)| now() >= *retry);
+            if !self.open.contains_key(id) && may_open && due {
                 let index = self.next_index;
                 self.next_index += 1;
                 match open_speaker(speaker, self.shared.clone(), index) {
@@ -636,10 +771,11 @@ impl Worker {
                         log::info!("playing on {}", speaker.name);
                         self.refused.remove(id);
                         self.open.insert(id.clone(), open);
-                        self.notice.take_if(|n| matches!(n.about, About::LinedUp | About::Unsettled));
+                        self.notice.take_if(|n| n.about == About::LinedUp);
                     }
                     Err(e) => {
                         log::warn!("could not open {}: {e:#}", speaker.name);
+                        self.no_answer |= audio::unanswered(&e);
                         self.refused.insert(id.clone(), (format!("{e:#}"), now() + RETRY_SECONDS));
                     }
                 }
@@ -653,13 +789,14 @@ impl Worker {
     }
 
     fn update_source(&mut self) {
-        if self.link.failed.swap(false, Ordering::Relaxed) && matches!(self.playing, Some(Playing::Computer(_))) {
+        if matches!(self.playing, Some(Playing::Computer(_))) && self.link.failed.load(Ordering::Relaxed) {
             self.stop_playing();
             self.retry_playing_at = now() + 1.0;
         }
         if self.open.is_empty() {
             // Nowhere to play, so let the computer play for itself until a speaker is back.
             self.stop_playing();
+            (self.lost, self.failures) = (None, 0);
             return;
         }
         let Some(source) = self.wanted.filter(|_| self.playing.is_none() && now() >= self.retry_playing_at) else {
@@ -672,14 +809,22 @@ impl Worker {
         self.shared.ring.restart_at(self.source_frame() as i64);
         if self.measuring.as_ref().is_none_or(|m| m.plan.is_none()) {
             // Every speaker jumps when this changes, which would spoil the chirps.
-            self.spare = 0.0;
+            self.room.spare = 0.0;
             self.shared.headroom.store((self.needed_headroom() * RATE) as i64, Ordering::Relaxed);
         }
-        self.flowing_since = now();
+        self.room.flowing_since = now();
         self.playing = match source {
             Source::Beat => Some(Playing::Beat(Beat::start(self.shared.clone()))),
             Source::Computer => {
                 let (done, starting) = mpsc::channel();
+                // Its own, because an earlier capture may still be ending.
+                let chosen = self.config.speakers.iter().filter(|(_, s)| s.enabled);
+                self.link = Link {
+                    volume: self.computers_volume.clone(),
+                    goes_on: self.captured,
+                    speakers: chosen.map(|(id, _)| id.clone()).collect(),
+                    ..Link::default()
+                };
                 let (shared, link) = (self.shared.clone(), self.link.clone());
                 std::thread::spawn(move || {
                     let _ = done.send(Capture::start(shared, link));
@@ -699,18 +844,17 @@ impl Worker {
                 self.stop_playing();
             }
             // It says so again after the speakers have been lined up.
-            capture::State::Unwanted if self.measuring.is_none() => {
-                self.wanted = None;
-                self.stop_playing();
-                let text = "Stopped, because another output was chosen for this computer's sound";
-                // What came of lining up meanwhile still matters.
-                self.notice = Some(match self.notice.take().filter(|n| n.problem) {
-                    Some(notice) => Notice { text: format!("{text}. {}", notice.text), ..notice },
-                    None => Notice { text: text.to_owned(), problem: false, about: About::Other },
-                });
-            }
+            capture::State::Unwanted if self.measuring.is_none() => self.give_way(),
             _ => {}
         }
+    }
+
+    /// Somebody chose another output.
+    fn give_way(&mut self) {
+        self.wanted = None;
+        self.stop_playing();
+        let why = "Stopped, because another output was chosen for this computer's sound";
+        self.stopped = Some((why.to_owned(), false));
     }
 
     /// Follow up on a capture that was starting.
@@ -719,21 +863,47 @@ impl Worker {
         match starting.try_recv() {
             Ok(Ok(capture)) => {
                 self.playing = Some(Playing::Computer(capture));
-                self.flowing_since = now();
+                self.capture_works();
             }
-            Ok(Err(e)) => {
-                self.playing = None;
-                self.wanted = None;
-                self.complain(e.context("Could not take over the computer's sound"));
-            }
-            Err(mpsc::TryRecvError::Disconnected) => self.playing = None,
+            Ok(Err(e)) => self.capture_failed(e),
+            Err(mpsc::TryRecvError::Disconnected) => self.capture_failed(anyhow::anyhow!("It ended unexpectedly")),
             Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn capture_works(&mut self) {
+        (self.captured, self.failures) = (true, 0);
+        self.lost = None;
+        self.room.flowing_since = now();
+    }
+
+    /// Whatever is wrong may pass: the sound server is being started again, or a Mac is changing its output because a
+    /// speaker has just connected. If it has worked since Start was pressed, it goes on trying, because nobody pressed
+    /// Stop. Otherwise it may never work, so that ends after a while.
+    fn capture_failed(&mut self, error: anyhow::Error) {
+        self.playing = None;
+        self.failures += 1;
+        if !self.captured && self.failures >= FIRST_FAILURES {
+            (self.wanted, self.lost) = (None, None);
+            let error = error.context("Could not take over the computer's sound");
+            log::warn!("{error:#}");
+            self.stopped = Some((format!("{error:#}"), true));
+            return;
+        }
+        self.retry_playing_at = now() + f64::from(self.failures).min(LONGEST_RETRY_SECONDS);
+        log::warn!("could not take over the computer's sound, failure {}: {error:#}", self.failures);
+        if !self.captured {
+            self.lost = Some(format!("Could not take over the computer's sound yet. Trying again. {error:#}"));
+        } else if self.failures >= TELL_AFTER {
+            self.lost = Some(format!("This computer's sound was lost, and Syncly is trying to get it back. {error:#}"));
         }
     }
 
     /// On macOS, ending a capture can hang for a minute and a half if its permission question was
     /// never answered. So it ends elsewhere, and gets a moment to do so in the normal case.
     fn stop_playing(&mut self) {
+        // Nothing of it is to be heard any more, however long it takes to end.
+        self.link.stopped.store(true, Ordering::Relaxed);
         let (done, ended) = mpsc::channel();
         match self.playing.take() {
             Some(Playing::Starting(starting)) => std::thread::spawn(move || {
@@ -754,18 +924,20 @@ impl Worker {
         self.shared.clock.get().frame_at(now())
     }
 
-    fn needed_headroom(&self) -> f64 {
+    /// What the speakers that are open need, as far as they have said.
+    fn known_headroom(&self) -> f64 {
         let slowest = self.open.values().map(|o| o.latency.seconds).fold(0.0, f64::max);
         // Somebody may have to play earlier than without any delay. Then all others have to wait.
         let delay =
             |(id, o): (&String, &Open)| o.live_ms + self.config.speakers.get(id).map_or(0.0, |s| f64::from(s.delay_ms));
         let early = -self.open.iter().map(delay).fold(0.0, f64::min) / 1000.0;
-        (slowest + early + MARGIN_SECONDS + self.spare).clamp(0.1, MAX_HEADROOM_SECONDS)
+        slowest + early + MARGIN_SECONDS
     }
 
-    /// Sound can only be played once it has been captured. Outputs that keep asking for it earlier
-    /// than it arrives push everything back by what was missing. A single hiccup or a pause does not
-    /// count, because the delay this adds stays until the source is started again.
+    fn needed_headroom(&self) -> f64 {
+        (self.known_headroom() + self.room.spare).clamp(0.1, MAX_HEADROOM_SECONDS)
+    }
+
     fn update_headroom(&mut self) {
         for open in self.open.values_mut() {
             let measured = open.control.device_latency_us.load(Ordering::Relaxed) as f64 / 1e6;
@@ -786,23 +958,13 @@ impl Worker {
         let starved = starved as f64 / RATE;
         let lateness = (self.source_frame() - self.shared.ring.end() as f64) / RATE;
         let playing = matches!(self.playing, Some(Playing::Computer(_) | Playing::Beat(_)));
-        if !playing || lateness > IDLE_SECONDS || starved > IDLE_SECONDS || self.measuring.is_some() {
-            self.flowing_since = now();
-            return;
-        }
-        if now() - self.flowing_since < 1.0 {
+        // Under the chirps nothing may move. While the speakers are given time before them, music still plays.
+        if !playing || self.measuring.as_ref().is_some_and(|m| m.plan.is_some()) {
+            self.room.flowing_since = now();
             return;
         }
         let current = self.shared.headroom.load(Ordering::Relaxed) as f64 / RATE;
-        let mut wanted = current.max(self.needed_headroom());
-        if starved > 0.0 {
-            if (0.2..STARVING_SECONDS).contains(&(now() - self.starved_at)) {
-                wanted = wanted.max(current + starved + 0.01);
-                self.spare += (wanted - self.needed_headroom()).max(0.0);
-            }
-            self.starved_at = now();
-        }
-        let wanted = wanted.min(MAX_HEADROOM_SECONDS);
+        let wanted = self.room.update(now(), current, self.known_headroom(), lateness, starved);
         if wanted > current + 0.001 {
             log::info!("headroom raised from {:.0} to {:.0} ms", current * 1000.0, wanted * 1000.0);
             self.shared.headroom.store((wanted * RATE) as i64, Ordering::Relaxed);
@@ -985,7 +1147,7 @@ impl Worker {
 
     /// Take over the delays that line the speakers up, or explain why there are none. `doubt`: why they may not be
     /// right for long.
-    fn apply(&mut self, speakers: &[String], lags: &[Lag], doubt: Option<&str>) {
+    fn apply(&mut self, speakers: &[String], lags: &[Lag], doubt: Option<Doubt>) {
         let delays = delays(lags);
         let mut problems = vec![];
         for (i, (id, lag)) in speakers.iter().zip(lags).enumerate() {
@@ -999,7 +1161,7 @@ impl Worker {
             match (lag, &delays) {
                 (_, Some(delays)) => {
                     settings.change(Change::Delay(delays[i] as f32));
-                    open.timing = Timing::Measured;
+                    open.timing = if doubt.is_some() { Timing::ForNow } else { Timing::Measured };
                 }
                 (Lag::Measured { .. }, None) => {}
                 (Lag::NotHeard, None) => {
@@ -1021,18 +1183,65 @@ impl Worker {
             };
         }
         self.unsaved = true;
-        self.notice = Some(if let Some(delays) = delays {
-            let who = if speakers.len() == 2 { "Both".to_owned() } else { format!("All {}", speakers.len()) };
-            let apart = delays.iter().copied().fold(0.0, f64::max);
-            let (text, problem, about) = match doubt {
-                None => (format!("{who} speakers are lined up. They were {apart:.0} ms apart."), false, About::LinedUp),
-                Some(why) => (format!("{who} speakers are lined up for now. {why}"), true, About::Unsettled),
-            };
-            Notice { text, problem, about }
-        } else {
+        let Some(delays) = delays else {
             problems.push("Nothing was changed. Line up again when that is fixed.".to_owned());
-            Notice { text: problems.join(" "), problem: true, about: About::Other }
+            self.notice = Some(Notice { text: problems.join(" "), problem: true, about: About::Other });
+            return;
+        };
+        // They are held back so that they agree with each other, as if there were no others.
+        let others = self.open.iter_mut().filter(|(id, _)| !speakers.contains(id));
+        others.for_each(|(_, open)| open.timing = Timing::Unknown);
+        // A doubt lasts, see `doubtful`.
+        self.notice = doubt.is_none().then(|| {
+            let apart = delays.iter().copied().fold(0.0, f64::max);
+            let text = format!("{} speakers are lined up. They were {apart:.0} ms apart.", all_of(speakers.len()));
+            Notice { text, problem: false, about: About::LinedUp }
         });
+        self.doubt = doubt.map(|doubt| (doubt, speakers.to_vec()));
+    }
+
+    /// What to say for as long as the speakers are lined up only for now.
+    fn doubtful(&self) -> Option<Notice> {
+        let (doubt, speakers) = self.doubt.as_ref().filter(|_| self.measuring.is_none())?;
+        let taking_part = self.open.iter().filter(|(id, _)| self.takes_part(id));
+        let timings: Vec<Timing> = taking_part.map(|(_, open)| open.timing).collect();
+        // If there is a speaker that has not been lined up at all, that comes first.
+        let still = timings.len() > 1 && timings.iter().all(|t| t.lined_up()) && timings.contains(&Timing::ForNow);
+        let here = |id: &&String| self.open.contains_key(*id) && self.takes_part(id);
+        let unheard = doubt.unheard.iter().map(|i| &speakers[*i]).filter(here);
+        let names: Vec<&str> = unheard.map(|id| self.config.speakers[id].name.as_str()).collect();
+        let stopped_hearing = |who: &str, them| {
+            format!("But then the microphone stopped hearing {who}. Turn {them} up and line up again.")
+        };
+        let why = match &names[..] {
+            [] => doubt.why.to_owned(),
+            [one] => stopped_hearing(one, "it"),
+            [others @ .., last] => stopped_hearing(&format!("{} and {last}", others.join(", ")), "them"),
+        };
+        let text = format!("{} speakers are lined up for now. {why}", all_of(timings.len()));
+        still.then_some(Notice { text, problem: true, about: About::Other })
+    }
+
+    /// What to say now. First whatever lasts: that is worked out afresh each time, so nothing is said for longer than
+    /// it is true, and no piece of news is lost because of it.
+    fn to_say(&self) -> Option<Notice> {
+        let both = |first: &str, then: &Notice| {
+            let text = format!("{}. {}", first.trim_end_matches('.'), then.text);
+            Some(Notice { text, problem: true, about: About::Other })
+        };
+        let news = match (&self.notice, self.doubtful()) {
+            (Some(notice), Some(doubt)) if !notice.problem => both(&notice.text, &doubt),
+            (Some(notice), _) => Some(notice.clone()),
+            (None, doubt) => doubt,
+        };
+        let wrong = self.trouble.as_ref().or(self.lost.as_ref()).map(|text| (text, true));
+        let Some((lasting, problem)) = wrong.or(self.stopped.as_ref().map(|(text, problem)| (text, *problem))) else {
+            return news;
+        };
+        match news.filter(|n| n.problem) {
+            Some(news) => both(lasting, &news),
+            None => Some(Notice { text: lasting.clone(), problem, about: About::Other }),
+        }
     }
 
     /// How loud the system makes a speaker, as a factor. It goes with the cube of its volume.
@@ -1260,7 +1469,7 @@ impl Worker {
         // Whoever has just been put back is not lost.
         let put_back = self.put_back.as_ref().filter(|(.., when)| *when > f.since);
         let known_at = put_back.map_or(f.since, |(.., when)| *when).max(f.together_at.unwrap_or(0.0));
-        let unknown = f.speakers.iter().find(|id| self.open.get(*id).is_some_and(|o| o.timing != Timing::Measured));
+        let unknown = f.speakers.iter().find(|id| self.open.get(*id).is_some_and(|o| !o.timing.lined_up()));
         if let Some(id) = unknown.filter(|_| now() - known_at > FIND_SECONDS) {
             let name = self.config.speakers.get(id).map_or(id.as_str(), |s| s.name.as_str());
             return Some((format!("{name} could not be found in the music. Line up again"), Problem));
@@ -1370,15 +1579,18 @@ impl Worker {
             microphones: self.microphones.clone(),
             microphone: self.microphone_in_use().map(|m| m.id.clone()),
             source: self.wanted,
-            waiting: matches!(self.playing, Some(Playing::Starting(_))),
+            waiting: self.wanted == Some(Source::Computer)
+                && !self.open.is_empty()
+                && !matches!(self.playing, Some(Playing::Computer(_))),
             level: match self.playing {
                 Some(Playing::Computer(_)) => f32::from_bits(self.link.level.load(Ordering::Relaxed)),
                 _ => 0.0,
             },
             measuring,
-            notice: self.notice.clone(),
+            notice: self.to_say(),
             preferences: self.config.preferences,
             live,
+            handled: self.handled,
         };
     }
 }
@@ -1390,20 +1602,20 @@ const SILENT_MICROPHONE: &str = if cfg!(target_os = "macos") {
     "The microphone recorded only silence. Check that it is not muted, then measure again"
 };
 
+/// The beginning of a sentence about this many speakers.
+fn all_of(speakers: usize) -> String {
+    if speakers == 2 { "Both".to_owned() } else { format!("All {speakers}") }
+}
+
 const STILL_SETTLING: &str = "Their timing still changes, as it does after connecting. Line up again in a few minutes.";
-const NOT_HEARD_LATER: &str = "But then the microphone stopped hearing one of them. Turn it up and line up again.";
 const DISAGREE: &str = "The measurements did not agree well. If you hear an echo, line up again when it is quieter.";
 
 /// Why the speakers may not stay together, if so, once the chirps are not repeated any more. If they were played only
 /// once, that was enough, or repeating is turned off.
-fn doubt(times: &[Vec<Lag>], sure: bool, fresh: bool) -> Option<&'static str> {
-    match times {
-        _ if sure => None,
-        [] | [_] => None,
-        [.., last] if last.contains(&Lag::NotHeard) => Some(NOT_HEARD_LATER),
-        _ if fresh => Some(STILL_SETTLING),
-        _ => Some(DISAGREE),
-    }
+fn doubt(times: &[Vec<Lag>], sure: bool, fresh: bool) -> Option<Doubt> {
+    let [_, .., last] = times else { return None };
+    let unheard = (0..last.len()).filter(|i| last[*i] == Lag::NotHeard).collect();
+    (!sure).then_some(Doubt { why: if fresh { STILL_SETTLING } else { DISAGREE }, unheard })
 }
 
 /// Whether playing the chirps again may help. A speaker that the microphone does not hear twice in a row is too
@@ -1445,6 +1657,399 @@ fn turn_at(plan: &Plan, frame: f64) -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// An engine that has not been started, with these speakers found, turned on and playing.
+    fn worker(names: &[&str]) -> Worker {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let config_path = std::env::temp_dir().join(format!("syncly-engine-{}-{number}.json", std::process::id()));
+        let config = Config::load(&config_path);
+        let mut worker = Worker::new(Options { config_path, settle_seconds: 20.0 }, config, Arc::default());
+        names.iter().for_each(|name| connect(&mut worker, name));
+        worker
+    }
+
+    fn connect(worker: &mut Worker, name: &str) {
+        let id = name.to_owned();
+        let known = worker.config.speakers.entry(id.clone()).or_default();
+        (known.name, known.enabled) = (id.clone(), true);
+        worker.found.retain(|f| f.id != id);
+        worker.found.push(Device { id: id.clone(), name: id.clone(), bluetooth: true, volume: None, direct: false });
+        let control = Arc::new(Control::default());
+        control.locked.store(true, Ordering::Relaxed);
+        let index = worker.next_index;
+        worker.next_index += 1;
+        worker.open.insert(
+            id,
+            Open {
+                _stream: audio::Stream::silent(),
+                control,
+                failed: Arc::default(),
+                index,
+                since: now(),
+                latency: Latency::default(),
+                timing: Timing::Unknown,
+                direct: false,
+                live_ms: 0.0,
+            },
+        );
+    }
+
+    fn seen(worker: &Worker) -> View {
+        worker.publish();
+        worker.published.lock().unwrap().clone()
+    }
+
+    fn says(view: &View) -> &str {
+        view.notice.as_ref().map_or("", |n| n.text.as_str())
+    }
+
+    /// A line-up of these speakers that has just begun.
+    fn measuring(worker: &Worker, names: &[&str]) -> Measuring {
+        let speakers: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+        Measuring {
+            connections: worker.connections(&speakers),
+            speakers,
+            microphone: String::new(),
+            began: now(),
+            _microphone: audio::Stream::silent(),
+            microphone_failed: Arc::default(),
+            recording: Arc::new(Mutex::new(Recording::new(RATE))),
+            plan: None,
+            times: vec![],
+            usable: None,
+            fresh: false,
+            pause: (0.0, 0.0),
+        }
+    }
+
+    /// As at the end of a line-up of these speakers.
+    fn line_up(worker: &mut Worker, names: &[&str], doubt: Option<&'static str>) {
+        line_up_without_hearing(worker, names, doubt, vec![]);
+    }
+
+    fn line_up_without_hearing(worker: &mut Worker, names: &[&str], why: Option<&'static str>, unheard: Vec<usize>) {
+        let speakers: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+        let lags: Vec<Lag> = (0..names.len()).map(|i| Lag::Measured { ms: i as f64 * 40.0, spread_ms: 0.4 }).collect();
+        worker.apply(&speakers, &lags, why.map(|why| Doubt { why, unheard }));
+    }
+
+    #[test]
+    fn who_was_not_heard_is_only_asked_for_while_it_is_there() {
+        let mut worker = worker(&["JBL", "Bose", "Sony"]);
+        line_up_without_hearing(&mut worker, &["JBL", "Bose", "Sony"], Some(STILL_SETTLING), vec![2]);
+        let text = says(&seen(&worker)).to_owned();
+        assert!(text.contains("stopped hearing Sony. Turn it up") && !text.contains(STILL_SETTLING), "{text}");
+        worker.handle(Command::Change("Sony".into(), Change::LineUp(false)));
+        let text = says(&seen(&worker)).to_owned();
+        assert_eq!(text, format!("Both speakers are lined up for now. {STILL_SETTLING}"), "the others were heard");
+
+        for (unheard, says_of_them) in [
+            (vec![1, 2], "stopped hearing Bose and Sony. Turn them up"),
+            (vec![0, 1, 2], "stopped hearing JBL, Bose and Sony. Turn them up"),
+        ] {
+            let mut worker = self::worker(&["JBL", "Bose", "Sony"]);
+            line_up_without_hearing(&mut worker, &["JBL", "Bose", "Sony"], Some(STILL_SETTLING), unheard);
+            assert!(says(&seen(&worker)).contains(says_of_them), "{}", says(&seen(&worker)));
+        }
+    }
+
+    #[test]
+    fn the_speaker_that_is_too_quiet_now_is_the_one_that_is_named() {
+        let mut worker = worker(&["Bose", "JBL"]);
+        let volume = |level, muted| Some(Volume { level, muted, balance: vec![1.0] });
+        for speaker in &mut worker.found {
+            speaker.volume = volume(0.1, speaker.name == "JBL");
+        }
+        worker.handle(Command::Measure);
+        assert!(says(&seen(&worker)).starts_with("Bose is turned down"));
+        worker.found[0].volume = volume(0.6, false);
+        worker.update_too_quiet();
+        assert!(says(&seen(&worker)).starts_with("JBL is muted"));
+        worker.found[1].volume = volume(0.15, false);
+        worker.update_too_quiet();
+        let text = says(&seen(&worker)).to_owned();
+        assert!(text.starts_with("JBL is turned down"), "{text}");
+        // While a fader is dragged, a text that changes all the time could not be read.
+        worker.found[1].volume = volume(0.16, false);
+        worker.update_too_quiet();
+        assert_eq!(says(&seen(&worker)), text);
+        worker.found[1].volume = volume(0.6, false);
+        worker.update_too_quiet();
+        assert_eq!(says(&seen(&worker)), "");
+    }
+
+    #[test]
+    fn why_a_line_up_stopped_does_not_hide_that_the_others_are_in_doubt() {
+        let mut worker = worker(&["JBL", "Bose", "Sony"]);
+        line_up(&mut worker, &["JBL", "Bose", "Sony"], Some(STILL_SETTLING));
+        worker.measuring = Some(measuring(&worker, &["JBL", "Bose", "Sony"]));
+        worker.handle(Command::Change("Sony".into(), Change::Enabled(false)));
+        worker.update_speakers();
+        worker.update_measuring();
+        for gave_way in [false, true] {
+            if gave_way {
+                worker.give_way();
+            }
+            let view = seen(&worker);
+            assert!(says(&view).contains("because a speaker was turned off. Both speakers are lined up for now"));
+            assert!(view.notice.unwrap().problem);
+        }
+    }
+
+    #[test]
+    fn why_start_was_given_up_outlasts_a_line_up() {
+        let mut worker = worker(&["JBL", "Bose"]);
+        worker.handle(Command::Play(Some(Source::Computer)));
+        worker.complain(anyhow::anyhow!("JBL is muted"));
+        (0..FIRST_FAILURES).for_each(|_| fail_to_capture(&mut worker, "not allowed"));
+        let text = says(&seen(&worker)).to_owned();
+        assert_eq!(text, "Could not take over the computer's sound: not allowed. JBL is muted");
+        line_up(&mut worker, &["JBL", "Bose"], None);
+        assert!(says(&seen(&worker)).contains("not allowed"), "Start was pressed, and nobody says why it is silent");
+        // Whoever lines up now has read it.
+        worker.handle(Command::Measure);
+        line_up(&mut worker, &["JBL", "Bose"], None);
+        assert!(seen(&worker).notice.unwrap().lined_up());
+    }
+
+    #[test]
+    fn many_moves_of_a_fader_are_carried_out_together() {
+        let mut worker = worker(&["JBL", "Bose"]);
+        let (sender, inbox) = mpsc::channel();
+        let moved = |level| Command::Change("JBL".into(), Change::Volume(level));
+        (0..30).for_each(|i| sender.send(moved(0.9 - i as f32 / 100.0)).unwrap());
+        sender.send(Command::Play(None)).unwrap();
+        sender.send(moved(0.2)).unwrap();
+        sender.send(Command::Change("Bose".into(), Change::Enabled(false))).unwrap();
+        sender.send(Command::Change("Bose".into(), Change::Enabled(true))).unwrap();
+        sender.send(moved(0.3)).unwrap();
+        sender.send(Command::Quit).unwrap();
+        // Up to one that needs the rest of a pass before the next, such as opening a speaker.
+        let done = |worker: &mut Worker| worker.carry_out(&inbox).then_some(worker.handled);
+        assert_eq!(done(&mut worker), Some(31));
+        assert_eq!(done(&mut worker), Some(33));
+        assert_eq!(done(&mut worker), Some(34));
+        assert_eq!(done(&mut worker), None, "it is to quit");
+        assert_eq!(worker.config.speakers["JBL"].volume, 0.3, "nothing before that is lost");
+        drop(sender);
+        assert!(!worker.carry_out(&inbox));
+    }
+
+    #[test]
+    fn a_sound_server_that_does_not_answer_is_not_asked_for_each_speaker() {
+        let mut worker = worker(&["JBL", "Bose"]);
+        let volume = |level| Volume { level, muted: false, balance: vec![1.0] };
+        worker.scanned(Err(anyhow::anyhow!(audio::NO_ANSWER).context("Could not list the speakers")));
+        worker.open.clear();
+        worker.turned.insert("JBL".into(), volume(0.4));
+        worker.update_speakers();
+        worker.turn_volumes();
+        assert!(worker.refused.is_empty() && worker.next_index == 2, "tried to open one");
+        assert_eq!(worker.turned["JBL"], volume(0.4), "that is still to be done");
+        worker.scanned(Err(anyhow::anyhow!("something else")));
+        assert!(!worker.no_answer);
+    }
+
+    #[test]
+    fn a_line_up_that_may_not_hold_is_still_in_doubt_after_start() {
+        let mut worker = worker(&["JBL", "Bose"]);
+        line_up(&mut worker, &["JBL", "Bose"], Some(STILL_SETTLING));
+        assert!(says(&seen(&worker)).starts_with("Both speakers are lined up for now"));
+        for source in [Some(Source::Beat), None, Some(Source::Beat)] {
+            worker.handle(Command::Play(source));
+            assert!(says(&seen(&worker)).starts_with("Both speakers are lined up for now"), "after {source:?}");
+        }
+        line_up(&mut worker, &["JBL", "Bose"], None);
+        worker.handle(Command::Play(None));
+        assert_eq!(says(&seen(&worker)), "", "this time it was certain");
+    }
+
+    #[test]
+    fn a_doubt_is_about_the_speakers_and_not_about_who_else_is_there() {
+        let mut worker = worker(&["JBL", "Bose", "Sony"]);
+        line_up(&mut worker, &["JBL", "Bose", "Sony"], Some(STILL_SETTLING));
+        assert!(says(&seen(&worker)).starts_with("All 3 speakers are lined up for now"));
+        // Headphones that were never to be lined up.
+        connect(&mut worker, "Headphones");
+        worker.config.speakers.get_mut("Headphones").unwrap().line_up = false;
+        worker.update_speakers();
+        assert!(says(&seen(&worker)).starts_with("All 3 speakers are lined up for now"));
+        // The two that stay may still be creeping.
+        worker.handle(Command::Change("Sony".into(), Change::Enabled(false)));
+        worker.update_speakers();
+        assert!(says(&seen(&worker)).starts_with("Both speakers are lined up for now"));
+        // One that has just come has to be lined up anyway.
+        connect(&mut worker, "Marshall");
+        assert_eq!(says(&seen(&worker)), "");
+    }
+
+    #[test]
+    fn a_speaker_gets_the_room_it_needs_however_early_it_asks() {
+        // It is opened together with the source, so at first the least headroom is all there is.
+        for asks_ms in [90, 200, 260, 350, 370, 380, 400, 500, 610, 900, 1500] {
+            let ahead = f64::from(asks_ms) / 1000.0;
+            let (mut room, mut headroom) = (Room::new(0.0), 0.1);
+            for tick in 1..60 {
+                let short = (ahead + 0.02 - headroom).max(0.0);
+                headroom = room.update(f64::from(tick) * 0.05, headroom, ahead + MARGIN_SECONDS, 0.01, short);
+            }
+            assert!(headroom >= ahead + 0.02, "{asks_ms} ms ahead: {headroom} s of room, so it is silent");
+            assert!(headroom < (ahead + 0.1).max(0.101), "{asks_ms} ms ahead: {headroom} s is more than needed");
+        }
+    }
+
+    #[test]
+    fn a_speaker_that_joins_before_the_chirps_gets_its_room_at_once() {
+        let mut worker = worker(&["JBL", "Bose"]);
+        worker.shared.headroom.store((0.32 * RATE) as i64, Ordering::Relaxed);
+        worker.playing = Some(Playing::Beat(Beat::start(worker.shared.clone())));
+        worker.measuring = Some(measuring(&worker, &["JBL", "Bose"]));
+        connect(&mut worker, "Sony");
+        worker.open["Sony"].control.device_latency_us.store(500_000, Ordering::Relaxed);
+        let headroom = |worker: &Worker| worker.shared.headroom.load(Ordering::Relaxed) as f64 / RATE;
+        let run = |worker: &mut Worker| {
+            for _ in 0..26 {
+                std::thread::sleep(TICK);
+                worker.update_headroom();
+            }
+        };
+        run(&mut worker);
+        assert!(headroom(&worker) > 0.5, "silent for the 20 s in which the speakers settle: {}", headroom(&worker));
+        // But under the chirps nothing may move.
+        let plan = Arc::new(Plan::new(0, vec![0, 1]));
+        worker.measuring.as_mut().unwrap().plan = Some((plan, now(), now() + 9.0));
+        worker.open["Sony"].control.device_latency_us.store(700_000, Ordering::Relaxed);
+        let before = headroom(&worker);
+        run(&mut worker);
+        assert_eq!(headroom(&worker), before);
+    }
+
+    #[test]
+    fn a_pause_in_the_sound_does_not_push_everything_back() {
+        let (mut room, known) = (Room::new(0.0), 0.32);
+        let mut headroom = known;
+        for tick in 1..400 {
+            let time = f64::from(tick) * 0.05;
+            // The source stops for two seconds, twice. Every output runs dry meanwhile, and says so once more in the
+            // moment in which sound arrives again.
+            let paused = [5.0, 12.0].iter().map(|from| time - from).find(|t| (0.0..2.0).contains(t));
+            let resumed = [7.0, 14.0].iter().any(|at| (0.0..0.05).contains(&(time - at)));
+            let lateness = paused.unwrap_or(0.01);
+            let starved = if resumed { 1.7 } else { (lateness - 0.3).max(0.0) };
+            headroom = room.update(time, headroom, known, lateness, starved);
+        }
+        assert!((headroom - known).abs() < 0.05, "{headroom}");
+    }
+
+    #[test]
+    fn a_capture_that_cannot_be_started_again_is_tried_until_it_works() {
+        let mut worker = worker(&["JBL"]);
+        worker.wanted = Some(Source::Computer);
+        worker.captured = true;
+        for failure in 1..=40 {
+            let (done, starting) = mpsc::channel();
+            worker.playing = Some(Playing::Starting(starting));
+            done.send(Err(anyhow::anyhow!("error {failure}"))).unwrap();
+            worker.update_starting();
+            assert!(worker.playing.is_none());
+            assert_eq!(worker.wanted, Some(Source::Computer), "given up after {failure} failures");
+            let pause = worker.retry_playing_at - now();
+            assert!((0.5..=6.0).contains(&pause), "tried again after {pause} s");
+            assert!(seen(&worker).waiting, "the window says that it plays");
+        }
+        assert!(says(&seen(&worker)).contains("error 40"), "nobody is told");
+    }
+
+    fn fail_to_capture(worker: &mut Worker, why: &'static str) {
+        let (done, starting) = mpsc::channel();
+        worker.playing = Some(Playing::Starting(starting));
+        done.send(Err(anyhow::anyhow!(why))).unwrap();
+        worker.update_starting();
+    }
+
+    #[test]
+    fn a_capture_that_never_worked_says_why_at_once_and_ends_some_time() {
+        let mut worker = worker(&["JBL"]);
+        worker.handle(Command::Play(Some(Source::Computer)));
+        // It may be the moment in which the first speaker connects and a Mac changes its output because of that.
+        let mut waited = 0.0;
+        for failure in 1..FIRST_FAILURES {
+            fail_to_capture(&mut worker, "not allowed");
+            assert_eq!(worker.wanted, Some(Source::Computer), "given up after {failure} failures");
+            assert!(says(&seen(&worker)).contains("not allowed"), "nobody is told after {failure} failures");
+            waited += worker.retry_playing_at - now();
+        }
+        assert!(waited > 10.0, "a Mac may need longer than {waited} s");
+        fail_to_capture(&mut worker, "not allowed");
+        assert_eq!(worker.wanted, None);
+        assert_eq!(says(&seen(&worker)), "Could not take over the computer's sound: not allowed");
+        // Without a speaker nothing is tried, so the next one that connects gets as many tries.
+        worker.handle(Command::Play(Some(Source::Computer)));
+        fail_to_capture(&mut worker, "not allowed");
+        let speakers = std::mem::take(&mut worker.open);
+        worker.update_source();
+        assert_eq!((worker.failures, says(&seen(&worker))), (0, ""));
+        drop(speakers);
+    }
+
+    #[test]
+    fn a_speaker_that_was_left_out_of_a_line_up_has_lost_its_place() {
+        for doubt in [None, Some(STILL_SETTLING)] {
+            let mut worker = worker(&["JBL", "Bose", "Sony"]);
+            line_up(&mut worker, &["JBL", "Bose", "Sony"], doubt);
+            worker.handle(Command::Change("Sony".into(), Change::LineUp(false)));
+            line_up(&mut worker, &["JBL", "Bose"], None);
+            worker.handle(Command::Change("Sony".into(), Change::LineUp(true)));
+            // The other two are held back as if it were not there.
+            assert_eq!(worker.open["Sony"].timing, Timing::Unknown);
+            assert_eq!(worker.open["JBL"].timing, Timing::Measured);
+        }
+        // If nothing came of it, everything is as it was.
+        let mut worker = worker(&["JBL", "Bose", "Sony"]);
+        line_up(&mut worker, &["JBL", "Bose", "Sony"], None);
+        worker.apply(&["JBL".into(), "Bose".into()], &[Lag::NotHeard, Lag::NotHeard], None);
+        assert_eq!(worker.open["Sony"].timing, Timing::Measured);
+    }
+
+    #[test]
+    fn what_stopped_the_music_is_said_until_start_and_the_rest_only_while_it_is_true() {
+        let mut worker = worker(&["JBL", "Bose"]);
+        line_up(&mut worker, &["JBL", "Bose"], Some(STILL_SETTLING));
+        worker.give_way();
+        let text = says(&seen(&worker)).to_owned();
+        assert!(text.starts_with("Stopped, because") && text.contains("Both speakers are lined up for now"), "{text}");
+        worker.handle(Command::Change("Bose".into(), Change::Enabled(false)));
+        worker.update_speakers();
+        let text = says(&seen(&worker)).to_owned();
+        assert_eq!(text, "Stopped, because another output was chosen for this computer's sound");
+        let text = "JBL is muted".to_owned();
+        worker.notice = Some(Notice { text, problem: true, about: About::TooQuiet });
+        assert!(says(&seen(&worker)).ends_with("sound. JBL is muted"));
+        worker.withdraw_notice(About::TooQuiet);
+        assert!(says(&seen(&worker)).starts_with("Stopped, because"), "nobody is told any more why it is silent");
+        worker.handle(Command::Play(Some(Source::Beat)));
+        assert_eq!(says(&seen(&worker)), "");
+    }
+
+    #[test]
+    fn trouble_that_passes_does_not_take_other_news_with_it() {
+        let mut worker = worker(&["JBL", "Bose"]);
+        worker.wanted = Some(Source::Computer);
+        worker.captured = true;
+        worker.apply(&["JBL".into(), "Bose".into()], &[Lag::NotHeard, Lag::NotHeard], None);
+        let advice = says(&seen(&worker)).to_owned();
+        assert!(advice.contains("did not hear JBL"));
+        (0..4).for_each(|_| fail_to_capture(&mut worker, "gone"));
+        let text = says(&seen(&worker)).to_owned();
+        assert!(text.contains("gone") && text.contains(&advice), "{text}");
+        worker.capture_works();
+        assert_eq!(says(&seen(&worker)), advice);
+        worker.scanned(Err(anyhow::anyhow!("No sound server")));
+        assert!(says(&seen(&worker)).starts_with("No sound server"));
+        worker.scanned(Ok(()));
+        assert_eq!(says(&seen(&worker)), advice);
+    }
+
     #[test]
     fn the_chirps_are_repeated_only_while_that_may_help() {
         let measured = Lag::Measured { ms: 5.0, spread_ms: 0.9 };
@@ -1462,9 +2067,10 @@ mod tests {
         let [good, missed, unsteady] = [measured, Lag::NotHeard, Lag::Unsteady].map(|lag| vec![measured, lag]);
         assert_eq!(doubt(&[good.clone(), good.clone()], true, true), None);
         assert_eq!(doubt(&[good.clone()], false, true), None, "repeating is turned off");
-        assert_eq!(doubt(&[good.clone(), missed.clone(), missed], false, true), Some(NOT_HEARD_LATER));
-        assert_eq!(doubt(&[good.clone(), unsteady], false, true), Some(STILL_SETTLING));
-        assert_eq!(doubt(&[good.clone(), good], false, false), Some(DISAGREE));
+        let because = |why, unheard| Some(Doubt { why, unheard });
+        assert_eq!(doubt(&[good.clone(), missed.clone(), missed], false, true), because(STILL_SETTLING, vec![1]));
+        assert_eq!(doubt(&[good.clone(), unsteady], false, true), because(STILL_SETTLING, vec![]));
+        assert_eq!(doubt(&[good.clone(), good], false, false), because(DISAGREE, vec![]));
     }
 
     #[test]

@@ -4,6 +4,7 @@ use std::ffi::{CStr, c_void};
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Context, Result, bail};
 use objc2::AnyThread;
@@ -40,6 +41,10 @@ impl Capture {
     pub fn start(shared: Arc<Shared>, link: Link) -> Result<Self> {
         let output = default_output();
         let tap = Tap::create()?;
+        if link.stopped.load(Ordering::Relaxed) {
+            // Somebody pressed Stop before answering.
+            bail!("It is not wanted any more");
+        }
         let feed = Feed::new(shared, link, tap.sample_rate()?);
         Ok(Self { _reader: Reader::start(tap.device, feed)?, _tap: tap, output })
     }
@@ -147,7 +152,10 @@ impl Tap {
         })?;
 
         let yes = || object(NSNumber::new_bool(true));
-        let uid = format!("app.syncly.capture.{}", std::process::id());
+        // Another one each time. The last one may not be gone yet, because macOS removes them in its own time, and two
+        // of the same name cannot be there at once.
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let uid = format!("app.syncly.capture.{}.{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
         let tap_uid = unsafe { description.UUID() }.UUIDString();
         let sub_tap = dictionary(&[(kAudioSubTapUIDKey, object(tap_uid)), (kAudioSubTapDriftCompensationKey, yes())]);
         let aggregate = dictionary(&[
@@ -238,10 +246,12 @@ fn get<T>(object: AudioObjectID, selector: u32, question: Option<&i32>, value: *
 
 fn check(what: &str, status: i32) -> Result<()> {
     if status != 0 {
-        bail!("macOS would not let Syncly {what} (error {status}). This needs macOS 14.2 or later");
+        bail!("macOS would not let Syncly {what} (error {status})");
     }
     Ok(())
 }
 
 /// Taps disappear with the process that made them.
 pub fn repair() {}
+
+pub fn finish() {}

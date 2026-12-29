@@ -4,6 +4,8 @@ mod controls;
 #[cfg(test)]
 mod cost;
 mod icons;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(test)]
 mod pictures;
 #[cfg(test)]
@@ -15,7 +17,7 @@ mod words;
 
 use std::process::Command as Process;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use eframe::egui::{
     self, Align, CentralPanel, Color32, Event, Frame, Galley, Id, Popup, Pos2, Rect, Response, ScrollArea, Sense,
@@ -44,6 +46,10 @@ const STRIP_WIDTH: std::ops::RangeInclusive<f32> = 112.0..=210.0;
 const SILENT_SECONDS: f64 = 1.5;
 /// The computer's sound is silent below this.
 const SILENCE: f32 = 0.0005;
+/// Another press of the big button or a speaker's key this soon belongs to a double click. By then it already does the
+/// opposite.
+const DOUBLE_CLICK_SECONDS: f64 = 0.5;
+const DOUBLE_CLICK_POINTS: f32 = 6.0;
 /// How long the tick is shown after lining up, and the good news about it.
 const TICK_SECONDS: f64 = 1.9;
 const NEWS_SECONDS: f64 = 6.5;
@@ -56,7 +62,10 @@ pub struct Window {
 impl Window {
     pub fn new(ctx: &egui::Context, engine: Engine) -> Self {
         set_style(ctx);
-        Self { engine, panel: Panel::new(open_bluetooth_settings) }
+        let panel = Panel::new(open_bluetooth_settings);
+        #[cfg(target_os = "macos")]
+        let panel = Panel { wheel_is_turned_round: Some(macos::wheel_is_turned_round), ..panel };
+        Self { engine, panel }
     }
 }
 
@@ -73,9 +82,18 @@ impl eframe::App for Window {
 /// Everything in the window, separate from the engine so it can be tested.
 #[derive(Default)]
 pub struct Panel {
-    /// Settings just changed here, shown until the engine has caught up.
-    edits: Vec<(String, Change, Instant)>,
-    preferred: Option<(Preferences, Instant)>,
+    /// How many commands have been given. The engine counts how many it has carried out, see `View::handled`.
+    given: u64,
+    /// What was changed here, and by which command. Shown as if it were so until the engine has carried that out,
+    /// which can take seconds while it opens or closes a speaker.
+    edits: Vec<(String, Change, u64)>,
+    preferred: Option<(Preferences, u64)>,
+    asked: Vec<(Command, u64)>,
+    /// Stop has been pressed, but it still plays.
+    stopping: bool,
+    /// When the big button was last pressed, and the key of which speaker.
+    pressed_at: Option<f64>,
+    switched: Option<(String, Option<Pos2>, f64)>,
     /// Where the slider for `live_from_ms` is while it is being dragged.
     live_from_ms: Option<f32>,
     settings_open: bool,
@@ -93,6 +111,8 @@ pub struct Panel {
     halo: f32,
     /// Opens the system's Bluetooth settings.
     open_bluetooth: Option<fn()>,
+    /// Whether a wheel that is turned up is reported as going down.
+    wheel_is_turned_round: Option<fn() -> bool>,
 }
 
 impl Panel {
@@ -101,17 +121,41 @@ impl Panel {
     }
 
     pub fn draw(&mut self, ui: &mut Ui, mut view: View) -> Vec<Command> {
-        let recent = |when: &Instant| when.elapsed() < Duration::from_millis(300);
-        self.edits.retain(|(_, _, when)| recent(when));
+        // A key that is held down repeats itself. That is meant for the arrows, and not for pressing a button over
+        // and over.
+        let again = |e: &Event| matches!(e, Event::Key { key: egui::Key::Space | egui::Key::Enter, repeat: true, .. });
+        ui.input_mut(|i| i.events.retain(|e| !again(e)));
+
+        let rolls = |e: &Event| matches!(e, Event::MouseWheel { .. });
+        let turned_round = self.wheel_is_turned_round.filter(|_| ui.input(|i| i.events.iter().any(rolls)));
+        controls::set_wheel_turned_round(ui, turned_round.is_some_and(|ask| ask()));
+
+        let open = |command: &u64| *command > view.handled;
+        self.edits.retain(|(.., command)| open(command));
+        self.preferred.take_if(|(_, command)| !open(command));
+        self.asked.retain(|(_, command)| open(command));
         for (id, change, _) in &self.edits {
             if let Some(speaker) = view.speakers.iter_mut().find(|s| s.id == *id) {
-                speaker.settings.change(*change);
+                as_if_changed(speaker, *change);
             }
         }
-        self.preferred.take_if(|(_, when)| !recent(when));
         if let Some((preferences, _)) = self.preferred {
             view.preferences = preferences;
         }
+        let plays = view.source.is_some();
+        for (command, _) in &self.asked {
+            match command {
+                Command::Play(source) => {
+                    (view.source, view.waiting) = (*source, *source == Some(Source::Computer));
+                }
+                Command::CancelMeasuring => {
+                    view.measuring = None;
+                    view.speakers.iter_mut().for_each(|s| s.chirping = false);
+                }
+                _ => {}
+            }
+        }
+        self.stopping = plays && view.source.is_none() && view.measuring.is_none();
         set_motion(ui.ctx(), view.preferences.animations);
         self.notice_changes(ui, &view);
 
@@ -144,6 +188,7 @@ impl Panel {
             self.settings(ui, &view, window, &mut commands);
         });
         controls::wheel_moves_the_rest(ui);
+        self.given += commands.len() as u64;
         commands
     }
 
@@ -189,18 +234,41 @@ impl Panel {
                 self.adjusting = false;
             }
         }
-        let space = |e: &Event| matches!(e, Event::Key { key: egui::Key::Space, pressed: true, repeat: false, .. });
         let free = ui.memory(|m| m.focused()).is_none();
-        if free && view.measuring.is_none() && ui.input(|i| i.events.iter().any(space)) {
-            commands.extend(start_or_stop(view));
+        if free && view.measuring.is_none() && ui.input(|i| i.key_pressed(egui::Key::Space)) {
+            self.start_or_stop(ui, view, commands);
         }
+    }
+
+    /// What the big button does.
+    fn start_or_stop(&mut self, ui: &Ui, view: &View, commands: &mut Vec<Command>) {
+        let now = now(ui);
+        if self.pressed_at.replace(now).is_some_and(|before| now - before < DOUBLE_CLICK_SECONDS) {
+            return;
+        }
+        if view.measuring.is_some() {
+            self.ask(Command::CancelMeasuring, commands);
+        } else if view.source.is_some() {
+            self.ask(Command::Play(None), commands);
+        } else if words::any_on(view) {
+            self.ask(Command::Play(Some(Source::Computer)), commands);
+        }
+    }
+
+    fn ask(&mut self, command: Command, commands: &mut Vec<Command>) {
+        commands.push(command.clone());
+        self.asked.push((command, self.given + commands.len() as u64));
     }
 
     /// The big button and what is going on. Returns where that is.
     fn stage(&mut self, ui: &mut Ui, view: &View, height: f32, commands: &mut Vec<Command>) -> Rect {
         let kit = kit(ui);
         let silent = self.silent_since.is_some_and(|when| now(ui) - when >= SILENT_SECONDS);
-        let (headline, line, line_tone) = words::headline(view, silent);
+        let (headline, line, line_tone) = if self.stopping {
+            ("Stopping".to_owned(), "This computer gets its sound back".to_owned(), Tone::Plain)
+        } else {
+            words::headline(view, silent)
+        };
         let headline = lay(ui, &headline, HEADLINE, 272.0, usize::MAX, Align::Center);
         let line = lay(ui, &line, TEXT, 264.0, usize::MAX, Align::Center);
         let (hint, hint_tone) = words::hint(view, self.since_lined_up(ui) > NEWS_SECONDS);
@@ -233,7 +301,7 @@ impl Panel {
         let beat = Quiet { enabled, ..Quiet::new(Id::unique("beat"), "Test beat", &icons::KNOCK) };
         let beat = beat.show(ui, row.left_center(), Align::LEFT);
         if beat.on_hover_text("A steady knock. It makes any echo easy to hear").clicked() {
-            commands.push(Command::Play(Some(Source::Beat)));
+            self.ask(Command::Play(Some(Source::Beat)), commands);
         }
         let settings = Quiet::new(Id::unique("settings"), "Settings", &icons::SLIDERS);
         let settings = Quiet { lit: self.settings_open, ..settings }.show(ui, row.right_center(), Align::RIGHT);
@@ -290,11 +358,7 @@ impl Panel {
             painter.galley(face.center() + vec2(0.0, 5.0), text, ink);
         });
         if key.on_hover_text(tip).clicked() {
-            if measuring {
-                commands.push(Command::CancelMeasuring);
-            } else {
-                commands.extend(start_or_stop(view));
-            }
+            self.start_or_stop(ui, view, commands);
         }
     }
 
@@ -490,7 +554,17 @@ impl Panel {
             ui.painter().galley(pos2(left + 16.0, face.center().y - text.size().y / 2.0), text, ink);
         });
         if key.clicked() {
-            self.change(speaker, Change::Enabled(!on), commands);
+            // Off and on again would cost a speaker its place among the others. And if one is not shown any more once it
+            // is off, another one has moved under the mouse.
+            let (now, at) = (now(ui), key.interact_pointer_pos());
+            let before = self.switched.replace((speaker.id.clone(), at, now));
+            let again = before.is_some_and(|(id, place, when)| {
+                let same_place = place.zip(at).is_some_and(|(a, b)| a.distance(b) < DOUBLE_CLICK_POINTS);
+                now - when < DOUBLE_CLICK_SECONDS && (id == speaker.id || same_place)
+            });
+            if !again {
+                self.change(speaker, Change::Enabled(!on), commands);
+            }
         }
         let name = format!("Adjust {} by hand", settings.name);
         let key = Key::new(id.with("by hand"), keys.with_min_x(keys.right() - 38.0), &name);
@@ -801,13 +875,26 @@ impl Panel {
     }
 
     fn change(&mut self, speaker: &SpeakerView, change: Change, commands: &mut Vec<Command>) {
-        self.edits.push((speaker.id.clone(), change, Instant::now()));
         commands.push(Command::Change(speaker.id.clone(), change));
+        self.edits.push((speaker.id.clone(), change, self.given + commands.len() as u64));
     }
 
     fn prefer(&mut self, new: Preferences, commands: &mut Vec<Command>) {
-        self.preferred = Some((new, Instant::now()));
         commands.push(Command::Prefer(new));
+        self.preferred = Some((new, self.given + commands.len() as u64));
+    }
+}
+
+/// What a speaker will be like once the engine has carried this out.
+fn as_if_changed(speaker: &mut SpeakerView, change: Change) {
+    speaker.settings.change(change);
+    match change {
+        Change::Enabled(false) => {
+            (speaker.state, speaker.timing) = (State::Off, Timing::Unknown);
+            (speaker.muted, speaker.finding, speaker.chirping) = (false, false, false);
+        }
+        Change::Enabled(true) if speaker.state == State::Off => speaker.state = State::Starting,
+        _ => {}
     }
 }
 
@@ -953,14 +1040,6 @@ fn draw_ring(ui: &Ui, view: &View, center: Pos2) {
 /// Whatever is scrolled out of sight there fades into this colour.
 fn on_color(color: Color32) -> UiBuilder {
     UiBuilder::new().ui_stack_info(UiStackInfo::new(UiKind::Frame).with_frame(Frame::NONE.fill(color)))
-}
-
-fn start_or_stop(view: &View) -> Option<Command> {
-    if view.source.is_some() {
-        Some(Command::Play(None))
-    } else {
-        words::any_on(view).then_some(Command::Play(Some(Source::Computer)))
-    }
 }
 
 fn name_of(channel: Channel) -> &'static str {

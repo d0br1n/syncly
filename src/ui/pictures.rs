@@ -104,6 +104,7 @@ fn pictures() {
     problem.notice = Some(Notice::new(text, true, false));
     let mut unsettled = View { source: None, live: None, ..view(2) };
     unsettled.preferences.live_sync = false;
+    unsettled.speakers.iter_mut().for_each(|s| s.timing = Timing::ForNow);
     let text = "Both speakers are lined up for now. Their timing still changes, as it does after connecting. Line up \
                 again in a few minutes.";
     unsettled.notice = Some(Notice::new(text, true, false));

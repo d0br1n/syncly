@@ -135,6 +135,7 @@ impl Pretend {
     }
 
     fn handle(&mut self, command: Command) {
+        self.view.handled += 1;
         match command {
             Command::Change(id, change) => self.change(&id, change),
             Command::Play(source) => {
@@ -192,7 +193,7 @@ impl Pretend {
             if s.muted {
                 Some(format!("{name} is muted. Move its volume slider, then line up again"))
             } else if preferences.own_volume && *volume < INAUDIBLE {
-                Some(format!("{name} is turned down to {:.0} %. Turn it up, then line up again", volume * 100.0))
+                Some(format!("{name} is turned down too far for the microphone. Turn it up, then line up again"))
             } else {
                 None
             }

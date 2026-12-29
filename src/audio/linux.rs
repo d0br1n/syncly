@@ -5,14 +5,18 @@
 
 use std::cell::RefCell;
 use std::ffi::CString;
+use std::io::ErrorKind;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime};
+use std::task::{Context as TaskContext, Poll, Wake, Waker};
+use std::thread::{JoinHandle, Thread};
+use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use futures::FutureExt;
-use futures::executor::block_on;
 use pulseaudio::protocol::stream::{BufferAttr, StreamFlags};
 use pulseaudio::protocol::{
     ChannelMap, ChannelVolume, PlaybackLatency, PlaybackStreamParams, Prop, Props, RecordStreamParams, SampleFormat,
@@ -22,10 +26,11 @@ use pulseaudio::{AsPlaybackSource, Client};
 
 use super::pactl::{self, Entry};
 use super::slots::{self, Slots};
-use super::{Device, Receive, Render, Volume, in_order};
+use super::{Device, NO_ANSWER, Receive, Render, Volume, in_order};
 use crate::capture::VIRTUAL_SINK;
 use crate::clock::now;
 
+const NOT_RUNNING: &str = "No PulseAudio or PipeWire sound server is running";
 /// Sound queued in the server. Bluetooth radios stall now and then, and this rides over it.
 const BUFFER_SECONDS: f64 = 0.08;
 /// Size of the blocks exchanged with the server.
@@ -43,6 +48,7 @@ const NO_BLUETOOTH_SECONDS: f64 = 30.0;
 pub struct System {
     pipewire: bool,
     extra: RefCell<Extra>,
+    computers_volume: RefCell<Option<Volume>>,
 }
 
 /// Places for more speakers than the sound server can handle.
@@ -56,7 +62,7 @@ enum Extra {
 impl System {
     pub fn connect() -> Result<Self> {
         let pipewire = pactl::run(&["info"])?.contains("PipeWire");
-        Ok(Self { pipewire, extra: RefCell::new(Extra::Off) })
+        Ok(Self { pipewire, extra: RefCell::new(Extra::Off), computers_volume: RefCell::default() })
     }
 
     /// Whether to connect speakers that Linux itself has no room for.
@@ -101,6 +107,8 @@ impl System {
 
     pub fn speakers(&self) -> Result<Vec<Device>> {
         let sinks = pactl::list("sinks").context("Could not list the speakers")?;
+        *self.computers_volume.borrow_mut() =
+            sinks.iter().find(|s| s.get("Name") == VIRTUAL_SINK).and_then(Entry::volume);
         let extra = self.extra_speakers();
         // Opening a telephone would also switch the speaker to that quality for every other program.
         let sinks = sinks.iter().filter(|s| !is_telephone(s)).map(device);
@@ -120,8 +128,7 @@ impl System {
         if let Some(address) = in_extra_place(id) {
             return slots::set_volume(address, volume.level);
         }
-        let channel = |share: &f32| ((volume.level * share * pactl::FULL_VOLUME).round() as u32).to_string();
-        let channels: Vec<String> = volume.balance.iter().map(channel).collect();
+        let channels = pactl::channels(volume);
         let mut args = vec!["set-sink-volume", id];
         args.extend(channels.iter().map(String::as_str));
         pactl::run(&args)?;
@@ -131,6 +138,11 @@ impl System {
 
     pub fn default_microphone(&self) -> Option<String> {
         pactl::run(&["get-default-source"]).ok()
+    }
+
+    /// What the volume keys have set while the computer's sound is taken over, when the speakers were last listed.
+    pub fn computers_volume(&self) -> Option<Volume> {
+        self.computers_volume.borrow().clone()
     }
 }
 
@@ -176,13 +188,46 @@ pub fn streams_elsewhere(sink: &str) -> Result<Vec<String>> {
     Ok(others.map(|s| s.index.clone()).collect())
 }
 
+/// Waits for the sound server's answer, but not for ever.
+fn answer<T>(question: impl Future<Output = T>) -> Result<T> {
+    struct Awake(Thread);
+    impl Wake for Awake {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Waker::from(Arc::new(Awake(std::thread::current())));
+    let (mut question, began) = (pin!(question), Instant::now());
+    loop {
+        if let Poll::Ready(answer) = question.as_mut().poll(&mut TaskContext::from_waker(&waker)) {
+            return Ok(answer);
+        }
+        let Some(left) = pactl::PATIENCE.checked_sub(began.elapsed()) else { bail!(NO_ANSWER) };
+        std::thread::park_timeout(left);
+    }
+}
+
 /// A connection to the sound server.
 struct Connection(Client);
 
 impl Connection {
     fn open() -> Result<Self> {
-        let client = Client::from_env(c"Syncly").context("No PulseAudio or PipeWire sound server is running")?;
-        Ok(Self(client))
+        let socket = pulseaudio::socket_path_from_env().context(NOT_RUNNING)?;
+        let cookie = pulseaudio::cookie_path_from_env().and_then(|path| std::fs::read(path).ok());
+        Self::open_at(&socket, cookie)
+    }
+
+    /// The library waits for the first answers without a limit of its own.
+    fn open_at(socket: &Path, cookie: Option<Vec<u8>>) -> Result<Self> {
+        let socket = UnixStream::connect(socket).context(NOT_RUNNING)?;
+        socket.set_read_timeout(Some(pactl::PATIENCE))?;
+        socket.set_write_timeout(Some(pactl::PATIENCE))?;
+        let late = |e: &std::io::Error| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut);
+        match Client::new_unix(c"Syncly", socket, cookie).map_err(anyhow::Error::from) {
+            Ok(client) => Ok(Self(client)),
+            Err(e) if e.chain().any(|cause| cause.downcast_ref().is_some_and(late)) => bail!(NO_ANSWER),
+            Err(e) => Err(e.context(NOT_RUNNING)),
+        }
     }
 }
 
@@ -231,6 +276,14 @@ impl Stream {
             }
         });
         Self { stop, watcher: Some(watcher) }
+    }
+}
+
+#[cfg(test)]
+impl Stream {
+    /// Stands in for one in tests.
+    pub fn silent() -> Self {
+        Self { stop: Arc::default(), watcher: None }
     }
 }
 
@@ -298,14 +351,14 @@ pub fn play(id: &str, start: impl FnOnce(f64) -> Render, failed: Arc<AtomicBool>
         flags: StreamFlags { start_muted: Some(false), ..flags() },
         ..PlaybackStreamParams::default()
     };
-    let stream = block_on(connection.0.create_playback_stream(params, fill.as_playback_source()))
+    let stream = answer(connection.0.create_playback_stream(params, fill.as_playback_source()))?
         .context("The speaker could not be opened")?;
-    block_on(stream.uncork())?;
+    answer(stream.uncork())??;
     let name = id.to_owned();
     Ok(Stream::watch(failed, move || {
         // The connection lives as long as its stream.
         let _ = &connection;
-        let timing = block_on(stream.timing_info())?;
+        let timing = answer(stream.timing_info())??;
         if timing.playing {
             let new = (timing.write_offset, heard_at(&timing, byte_rate));
             let old = anchor.lock().unwrap().replace(new);
@@ -357,12 +410,12 @@ pub fn record(id: &str, start: impl FnOnce(f64) -> Receive, failed: Arc<AtomicBo
         flags: flags(),
         ..RecordStreamParams::default()
     };
-    let stream = block_on(connection.0.create_record_stream(params, Sink(take)))
-        .context("The microphone could not be opened")?;
-    block_on(stream.uncork())?;
+    let stream =
+        answer(connection.0.create_record_stream(params, Sink(take)))?.context("The microphone could not be opened")?;
+    answer(stream.uncork())??;
     Ok(Stream::watch(failed, move || {
         let _ = &connection;
-        block_on(stream.timing_info())?;
+        answer(stream.timing_info())??;
         Ok(())
     }))
 }
@@ -421,6 +474,19 @@ mod tests {
         assert!(!sink("bluez_output.AA_AA_AA_AA_AA_03.1", "s16le 2ch 48000Hz"));
         assert!(!sink("bluez_output.AA_AA_AA_AA_AA_03.1", "s16le 1ch 44100Hz"));
         assert!(!sink("alsa_output.usb-headset", "s16le 1ch 16000Hz"));
+    }
+
+    #[test]
+    fn a_sound_server_that_never_greets_is_not_waited_for() {
+        let path = std::env::temp_dir().join(format!("syncly-silent-{}", std::process::id()));
+        let _silent = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let began = Instant::now();
+        let error = Connection::open_at(&path, None).err().expect("nobody has answered");
+        std::fs::remove_file(&path).unwrap();
+        assert!(crate::audio::unanswered(&error), "{error:#}");
+        assert!(began.elapsed() < pactl::PATIENCE * 2);
+        let error = Connection::open_at(&path, None).err().expect("nobody is there");
+        assert_eq!(error.to_string(), NOT_RUNNING);
     }
 
     #[test]

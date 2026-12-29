@@ -5,31 +5,54 @@
 //! JSON output, but that loses every name with an accent in it, so this reads the plain text.
 
 use std::collections::BTreeMap;
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
-use super::Volume;
+use super::{NO_ANSWER, Volume};
 
 /// 100 % in the sound server's own units.
-pub const FULL_VOLUME: f32 = 65_536.0;
+const FULL_VOLUME: f32 = 65_536.0;
+
+/// How long the sound server may take to answer. If it hangs, Syncly must not hang with it.
+pub const PATIENCE: Duration = Duration::from_secs(5);
 
 pub fn run(args: &[&str]) -> Result<String> {
-    let output = Command::new("pactl")
+    let mut child = Command::new("pactl")
         .args(args)
         // Untranslated, but with names left as they are.
         .env("LC_ALL", "C.UTF-8")
         .env("LANGUAGE", "")
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .context("The pactl command is missing. Install the pulseaudio-utils package")?;
-    if !output.status.success() {
-        let why = String::from_utf8_lossy(&output.stderr);
+    let (mut out, mut err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
+    let (done, said) = mpsc::channel();
+    // It ends when `pactl` does. What it says about an error is short, so it cannot get stuck saying it.
+    std::thread::spawn(move || {
+        let (mut stdout, mut stderr) = (vec![], vec![]);
+        let read = out.read_to_end(&mut stdout).and_then(|_| err.read_to_end(&mut stderr));
+        let _ = done.send(read.map(|_| (stdout, stderr)));
+    });
+    let Ok(said) = said.recv_timeout(PATIENCE) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!(NO_ANSWER);
+    };
+    let (stdout, stderr) = said?;
+    if !child.wait()?.success() {
+        let why = String::from_utf8_lossy(&stderr);
         if why.contains("Connection failure") {
             bail!("No PulseAudio or PipeWire sound server is running");
         }
         bail!("pactl {}: {}", args.join(" "), why.trim());
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim_end().to_owned())
+    Ok(String::from_utf8_lossy(&stdout).trim_end().to_owned())
 }
 
 /// One device or stream.
@@ -63,6 +86,12 @@ impl Entry {
         let balance = levels.iter().map(|l| if loudest == 0 { 1.0 } else { *l as f32 / loudest as f32 }).collect();
         Some(Volume { level: loudest as f32 / FULL_VOLUME, muted: self.get("Mute") == "yes", balance })
     }
+}
+
+/// The other way round: what to set each channel to.
+pub fn channels(volume: &Volume) -> Vec<String> {
+    let channel = |share: &f32| ((volume.level * share * FULL_VOLUME).round() as u32).to_string();
+    volume.balance.iter().map(channel).collect()
 }
 
 /// `what` is `sinks`, `sources` or `sink-inputs`.

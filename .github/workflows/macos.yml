@@ -5,7 +5,7 @@ on:
   workflow_call:
   push:
     branches: ["**"]
-    paths: ["src/audio/macos.rs", "src/capture/macos.rs", "packaging/macos/**", "tests/mac_audio.rs", ".github/workflows/macos.yml"]
+    paths: ["src/**/macos.rs", "src/audio/mod.rs", "src/capture/mod.rs", "Cargo.*", "packaging/macos/**", "tests/mac_audio.rs", ".github/workflows/macos.yml"]
 concurrency:
   group: macos-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true

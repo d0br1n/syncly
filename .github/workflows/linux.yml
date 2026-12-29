@@ -19,6 +19,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y pulseaudio pulseaudio-utils dbus
       - run: cargo test --release --lib
       - run: cargo test --release --test fake_bluetooth
+      - run: cargo test --release --test computers_sound -- --ignored --nocapture --test-threads 1
+        timeout-minutes: 15
       - run: cargo test --release --test fake_speakers -- --ignored --nocapture
       - run: cargo build --release && packaging/linux/build-deb.sh
       - uses: actions/upload-artifact@v4

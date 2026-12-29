@@ -9,9 +9,9 @@ use eframe::egui::accesskit::{self, Action, ActionData, Live, Orientation};
 use eframe::egui::emath::GuiRounding;
 use eframe::egui::epaint::{Mesh, RectShape};
 use eframe::egui::{
-    Align, Area, Color32, CornerRadius, CursorIcon, Event, EventFilter, Galley, Id, Key as Button, MouseWheelUnit,
-    Order, Pos2, Rect, Response, Role, Sense, Shadow, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, pos2,
-    vec2,
+    Align, Area, Color32, CornerRadius, CursorIcon, Event, EventFilter, Galley, Id, Key as Button, MouseWheelSource,
+    MouseWheelUnit, Order, Pos2, Rect, Response, Role, Sense, Shadow, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+    WidgetInfo, pos2, vec2,
 };
 
 use super::icons::{self, Icon, icon, tick, turned};
@@ -336,14 +336,31 @@ pub fn choice<T: Copy + PartialEq>(ui: &mut Ui, id: Id, rect: Rect, options: &[(
 /// volume that happens to pass under the pointer.
 type Roll = Option<(Option<Id>, f64)>;
 
+/// How far the wheel of a mouse was turned, up being more. Fingers on a touchpad only ever move the page: they coast
+/// after they have been lifted, and most systems let them push the page and not the view of it, so on a fader up
+/// would be down.
 fn wheel_steps(ui: &Ui) -> f32 {
     let step = |event: &Event| match event {
-        Event::MouseWheel { unit: MouseWheelUnit::Line, delta, .. } => delta.y,
-        Event::MouseWheel { unit: MouseWheelUnit::Point, delta, .. } => delta.y / 40.0,
-        Event::MouseWheel { unit: MouseWheelUnit::Page, delta, .. } => delta.y * 5.0,
+        Event::MouseWheel { unit: MouseWheelUnit::Line, delta, source, modifiers, .. } if modifiers.is_none() => {
+            let is_wheel = match source {
+                MouseWheelSource::Wheel => true,
+                MouseWheelSource::Trackpad | MouseWheelSource::Momentum => false,
+                // X11 gives lines for both. A wheel moves by whole ones, or a fine one by 120ths of a line, and
+                // fingers by anything.
+                MouseWheelSource::Unknown => ((f64::from(delta.y) * 120.0).round() / 120.0) as f32 == delta.y,
+            };
+            if is_wheel { delta.y } else { 0.0 }
+        }
         _ => 0.0,
     };
-    ui.input(|i| i.events.iter().map(step).sum())
+    let steps: f32 = ui.input(|i| i.events.iter().map(step).sum());
+    let turned_round = ui.data(|data| data.get_temp(Id::unique("wheel turned round"))).unwrap_or(false);
+    if turned_round { -steps } else { steps }
+}
+
+/// To be called before everything that reacts to the wheel. Some systems report a wheel that is turned up as going down.
+pub fn set_wheel_turned_round(ui: &Ui, turned_round: bool) {
+    ui.data_mut(|data| data.insert_temp(Id::unique("wheel turned round"), turned_round));
 }
 
 /// To be called after everything that reacts to the wheel: whatever is left moves the page.
@@ -362,11 +379,13 @@ pub fn wheel_moves_the_rest(ui: &Ui) {
 fn wheel(ui: &Ui, response: &Response) -> f32 {
     let steps = wheel_steps(ui);
     let now = now(ui);
-    let owner = ui.data(|data| data.get_temp::<Roll>(Id::unique("roll"))).flatten();
-    let mine = owner.is_some_and(|(id, _)| id == Some(response.id));
-    if !response.contains_pointer() || owner.is_some_and(|(_, when)| !mine && now - when < 0.4) {
+    let roll = ui.data(|data| data.get_temp::<Roll>(Id::unique("roll"))).flatten();
+    let owner = roll.filter(|(_, when)| now - when < 0.4).map(|(owner, _)| owner);
+    let mine = owner == Some(Some(response.id));
+    if !response.contains_pointer() || owner.is_some_and(|_| !mine) || steps == 0.0 && !mine {
         return 0.0;
     }
+    // The page would go on gliding for a moment.
     ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
     if steps == 0.0 {
         return 0.0;

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[cfg(target_os = "linux")]
 use crate::audio;
+use crate::audio::Volume;
 use crate::clock::{BlockClock, now};
 use crate::renderer::Shared;
 use crate::resample::StreamResampler;
@@ -22,12 +23,23 @@ mod platform;
 pub use platform::Capture;
 #[cfg(target_os = "linux")]
 pub use platform::VIRTUAL_SINK;
+/// Gives back what could not be given back before, because the sound system did not answer.
+pub use platform::finish;
 /// Undoes what a crashed run may have left behind.
 pub use platform::repair;
 
-/// What a capture shares with the engine.
+/// What a capture shares with the engine. Each has its own.
 #[derive(Clone, Default)]
 pub struct Link {
+    /// How loud the computer had been set, if this capture goes on for one that ended by itself. Otherwise its sound
+    /// is taken in full, because the speakers have volumes of their own. Only Linux knows this.
+    pub volume: Option<Volume>,
+    /// It is started again because an earlier one ended by itself, and not by a person.
+    pub goes_on: bool,
+    /// The outputs it plays on.
+    pub speakers: Vec<String>,
+    /// Set when it is no longer wanted. Ending can take a while, and the timeline belongs to somebody else by then.
+    pub stopped: Arc<AtomicBool>,
     /// Set when the capture has stopped by itself.
     pub failed: Arc<AtomicBool>,
     /// Loudest recent sample.
@@ -83,6 +95,9 @@ impl Feed {
     }
 
     fn block_at(&mut self, time: f64, samples: &[f32], channels: usize) {
+        if self.link.stopped.load(Ordering::Relaxed) {
+            return;
+        }
         let ring = &self.shared.ring;
         let length = (samples.len() / channels) as f64 * self.ratio;
         let due = self.shared.clock.get().frame_at(time);
@@ -150,6 +165,23 @@ mod tests {
         let shared = Arc::new(Shared::new());
         shared.clock.follow(Line { time: 0.0, frame: 0.0, rate: RATE });
         (shared.clone(), Feed::new(shared, Link::default(), rate))
+    }
+
+    #[test]
+    fn a_capture_that_is_still_ending_leaves_the_timeline_alone() {
+        let (shared, mut old) = feed(48_000.0);
+        old.block_at(0.01, &[0.5; 960], 2);
+        old.link.stopped.store(true, Ordering::Relaxed);
+        old.link.level.store(0, Ordering::Relaxed);
+        // The next one has begun.
+        shared.ring.restart_at(48_000);
+        let line = shared.clock.get();
+        for i in 101..=110 {
+            old.block_at(i as f64 * 0.01, &[0.5; 960], 2);
+        }
+        assert_eq!(shared.ring.end(), 48_000);
+        assert_eq!(shared.clock.get().frame, line.frame);
+        assert_eq!(old.link.level.load(Ordering::Relaxed), 0);
     }
 
     #[test]
